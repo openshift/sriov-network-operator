@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -980,10 +981,34 @@ var _ = Describe("SriovOperatorConfig controller", Ordered, func() {
 				})
 
 				It("should deploy the sriov-network-metrics-exporter DaemonSet", func() {
-					err := util.WaitForNamespacedObject(&appsv1.DaemonSet{}, k8sClient, testNamespace, "sriov-network-metrics-exporter", util.RetryInterval, util.APITimeout)
-					Expect(err).NotTo(HaveOccurred())
+					key := client.ObjectKey{Namespace: testNamespace, Name: "sriov-network-metrics-exporter"}
+					assertDaemonSetFields := func(g Gomega, daemonSet *appsv1.DaemonSet) {
+						g.Expect(daemonSet.Spec.UpdateStrategy.Type).To(Equal(appsv1.RollingUpdateDaemonSetStrategyType), "metrics exporter DaemonSet should use RollingUpdate")
+						rollingUpdate := daemonSet.Spec.UpdateStrategy.RollingUpdate
+						g.Expect(rollingUpdate).NotTo(BeNil(), "metrics exporter DaemonSet should define rolling update settings")
+						g.Expect(rollingUpdate.MaxUnavailable).NotTo(BeNil())
+						g.Expect(*rollingUpdate.MaxUnavailable).To(Equal(intstr.FromString("33%")))
+						g.Expect(daemonSet.Spec.Template.Spec.Tolerations).To(Equal([]corev1.Toleration{{Operator: corev1.TolerationOpExists}}), "metrics exporter DaemonSet should tolerate all taints")
+						g.Expect(daemonSet.Spec.Template.Spec.PriorityClassName).To(Equal("system-node-critical"), "metrics exporter DaemonSet should use the system-node-critical priority class")
+					}
 
-					err = util.WaitForNamespacedObject(&corev1.Service{}, k8sClient, testNamespace, "sriov-network-metrics-exporter-service", util.RetryInterval, util.APITimeout)
+					daemonSet := &appsv1.DaemonSet{}
+					Expect(util.WaitForNamespacedObject(daemonSet, k8sClient, key.Namespace, key.Name, util.RetryInterval, util.APITimeout)).To(Succeed())
+					assertDaemonSetFields(NewGomegaWithT(GinkgoT()), daemonSet)
+
+					original := daemonSet.DeepCopy()
+					daemonSet.Spec.UpdateStrategy = appsv1.DaemonSetUpdateStrategy{Type: appsv1.OnDeleteDaemonSetStrategyType}
+					daemonSet.Spec.Template.Spec.Tolerations = nil
+					daemonSet.Spec.Template.Spec.PriorityClassName = ""
+					Expect(k8sClient.Patch(ctx, daemonSet, client.MergeFrom(original))).To(Succeed())
+					Expect(util.TriggerSriovOperatorConfigReconcile(k8sClient, testNamespace)).To(Succeed())
+					Eventually(func(g Gomega) {
+						actual := &appsv1.DaemonSet{}
+						g.Expect(k8sClient.Get(ctx, key, actual)).To(Succeed())
+						assertDaemonSetFields(g, actual)
+					}, util.APITimeout, util.RetryInterval).Should(Succeed())
+
+					err := util.WaitForNamespacedObject(&corev1.Service{}, k8sClient, testNamespace, "sriov-network-metrics-exporter-service", util.RetryInterval, util.APITimeout)
 					Expect(err).ToNot(HaveOccurred())
 				})
 
