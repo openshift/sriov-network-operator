@@ -5,7 +5,7 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ include "sriov-network-operator.fullname" . }}-pre-delete-hook
+  name: {{ include "sriov-network-operator.fullname" . | trunc 47 }}-pre-delete-hook
   namespace: {{ .Release.Namespace }}
   annotations:
     "helm.sh/hook": pre-delete
