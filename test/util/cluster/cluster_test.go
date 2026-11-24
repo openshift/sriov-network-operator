@@ -1,12 +1,19 @@
 package cluster
 
 import (
+	"context"
+	"errors"
 	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 
 	sriovv1 "github.com/k8snetworkplumbingwg/sriov-network-operator/api/v1"
+	testclient "github.com/k8snetworkplumbingwg/sriov-network-operator/test/util/client"
 )
 
 func init() {
@@ -166,4 +173,85 @@ func extractNames(in []*sriovv1.InterfaceExt) []string {
 		ret = append(ret, intf.Name)
 	}
 	return ret
+}
+
+type fakeNodeClient struct {
+	typedcorev1.CoreV1Interface
+	typedcorev1.NodeInterface
+	nodes *corev1.NodeList
+	err   error
+}
+
+func (c *fakeNodeClient) Nodes() typedcorev1.NodeInterface { return c }
+
+func (c *fakeNodeClient) List(context.Context, metav1.ListOptions) (*corev1.NodeList, error) {
+	return c.nodes, c.err
+}
+
+func TestIsClusterStableWaitsForNodeRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		ready       corev1.ConditionStatus
+		cordoned    bool
+		annotations map[string]string
+		stable      bool
+	}{
+		{name: "ready Kubernetes node", ready: corev1.ConditionTrue, stable: true},
+		{name: "cordoned node", ready: corev1.ConditionTrue, cordoned: true},
+		{name: "missing readiness"},
+		{name: "not ready", ready: corev1.ConditionFalse},
+		{name: "kubelet stopped reporting", ready: corev1.ConditionUnknown},
+		{name: "MachineConfig update pending before reboot", ready: corev1.ConditionTrue, annotations: map[string]string{
+			"machineconfiguration.openshift.io/currentConfig": "rendered-worker-old",
+			"machineconfiguration.openshift.io/desiredConfig": "rendered-worker-new",
+			"machineconfiguration.openshift.io/state":         "Done",
+		}},
+		{name: "MachineConfig reboot in progress", ready: corev1.ConditionUnknown, annotations: map[string]string{
+			"machineconfiguration.openshift.io/currentConfig": "rendered-worker-old",
+			"machineconfiguration.openshift.io/desiredConfig": "rendered-worker-new",
+			"machineconfiguration.openshift.io/state":         "Working",
+		}},
+		{name: "MachineConfig update still working", ready: corev1.ConditionTrue, annotations: map[string]string{
+			"machineconfiguration.openshift.io/currentConfig": "rendered-worker-new",
+			"machineconfiguration.openshift.io/desiredConfig": "rendered-worker-new",
+			"machineconfiguration.openshift.io/state":         "Working",
+		}},
+		{name: "MachineConfig degraded", ready: corev1.ConditionTrue, annotations: map[string]string{
+			"machineconfiguration.openshift.io/currentConfig": "rendered-worker-new",
+			"machineconfiguration.openshift.io/desiredConfig": "rendered-worker-new",
+			"machineconfiguration.openshift.io/state":         "Degraded",
+		}},
+		{name: "MachineConfig rollout complete", ready: corev1.ConditionTrue, stable: true, annotations: map[string]string{
+			"machineconfiguration.openshift.io/currentConfig": "rendered-worker-new",
+			"machineconfiguration.openshift.io/desiredConfig": "rendered-worker-new",
+			"machineconfiguration.openshift.io/state":         "Done",
+		}},
+		{name: "matching MachineConfigs without state", ready: corev1.ConditionTrue, stable: true, annotations: map[string]string{
+			"machineconfiguration.openshift.io/currentConfig": "rendered-worker-new",
+			"machineconfiguration.openshift.io/desiredConfig": "rendered-worker-new",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "worker", Annotations: tc.annotations},
+				Spec:       corev1.NodeSpec{Unschedulable: tc.cordoned},
+			}
+			if tc.ready != "" {
+				node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: tc.ready}}
+			}
+			kube := &fakeNodeClient{nodes: &corev1.NodeList{Items: []corev1.Node{*node}}}
+			clients := &testclient.ClientSet{CoreV1Interface: kube}
+			stable, err := IsClusterStable(clients)
+			require.NoError(t, err)
+			assert.Equal(t, tc.stable, stable)
+		})
+	}
+}
+
+func TestIsClusterStableListError(t *testing.T) {
+	listErr := errors.New("node list failed")
+	clients := &testclient.ClientSet{CoreV1Interface: &fakeNodeClient{err: listErr}}
+	stable, err := IsClusterStable(clients)
+	require.ErrorIs(t, err, listErr)
+	assert.False(t, stable)
 }

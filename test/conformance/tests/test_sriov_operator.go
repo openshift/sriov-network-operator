@@ -1908,22 +1908,36 @@ func WaitForSRIOVStable() {
 	time.Sleep((10 + snoTimeoutMultiplier*20) * time.Second)
 
 	fmt.Println("Waiting for the sriov state to stable")
+	var stableSince time.Time
+	const requiredStableDuration = 5 * time.Second
+
 	Eventually(func(g Gomega) {
-		res, err := cluster.SriovStable(operatorNamespace, clients)
-		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(res).To(BeTrue())
+		clusterReady, err := cluster.IsClusterStable(clients)
+		if err != nil || !clusterReady {
+			stableSince = time.Time{}
+			g.Expect(err).ToNot(HaveOccurred(), "check cluster node readiness")
+			g.Expect(clusterReady).To(BeTrue(), "cluster nodes not yet stable")
+			return
+		}
+
+		stable, err := cluster.SriovStable(operatorNamespace, clients)
+		if err != nil || !stable {
+			stableSince = time.Time{}
+			g.Expect(err).ToNot(HaveOccurred(), "check SR-IOV readiness")
+			g.Expect(stable).To(BeTrue(), "SR-IOV conditions not yet stable")
+			return
+		}
+
+		if stableSince.IsZero() {
+			stableSince = time.Now()
+		}
+		g.Expect(time.Since(stableSince)).To(BeNumerically(">=", requiredStableDuration), "cluster and SR-IOV must remain stable")
 	}, waitingTime, 1*time.Second).Should(Succeed(), func() string {
 		return "SR-IOV Operator is not stable" +
 			k8sreporter.SriovNetworkNodeStatesSummary(clients) +
 			k8sreporter.Events(clients, operatorNamespace)
 	})
 	fmt.Println("Sriov state is stable")
-
-	Eventually(func() bool {
-		isClusterReady, err := cluster.IsClusterStable(clients)
-		Expect(err).ToNot(HaveOccurred())
-		return isClusterReady
-	}, waitingTime, 1*time.Second).Should(BeTrue())
 }
 
 func findInterface(sriovInfos *cluster.EnabledNodes, node string) *sriovv1.InterfaceExt { // For the context of tests is better to use a Mellanox card
