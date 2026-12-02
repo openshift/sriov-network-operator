@@ -115,6 +115,8 @@ spec:
           mountPath: /var/lib/kubelet/plugins
         - name: cdi-root
           mountPath: /var/run/cdi
+        - name: cni-devinfo
+          mountPath: /var/run/k8s.cni.cncf.io/devinfo
         - name: host-sys
           mountPath: /sys
         - name: host-dev
@@ -131,6 +133,10 @@ spec:
       - name: cdi-root
         hostPath:
           path: {{.DRADriverCDIRoot}}
+          type: DirectoryOrCreate
+      - name: cni-devinfo
+        hostPath:
+          path: /var/run/k8s.cni.cncf.io/devinfo
           type: DirectoryOrCreate
       - name: host-sys
         hostPath:
