@@ -3,6 +3,7 @@ package mapper
 import (
 	"fmt"
 	"reflect"
+	"slices"
 
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 )
@@ -73,7 +74,7 @@ func (i *Info) SetField(column string, value any) error {
 // ColumnByPtr returns the column name that corresponds to the field by the field's pointer
 func (i *Info) ColumnByPtr(fieldPtr any) (string, error) {
 	fieldPtrVal := reflect.ValueOf(fieldPtr)
-	if fieldPtrVal.Kind() != reflect.Ptr {
+	if fieldPtrVal.Kind() != reflect.Pointer {
 		return "", ovsdb.NewErrWrongType("ColumnByPointer", "pointer to a field in the struct", fieldPtr)
 	}
 	offset := fieldPtrVal.Pointer() - reflect.ValueOf(i.Obj).Pointer()
@@ -126,7 +127,7 @@ OUTER:
 // NewInfo creates a MapperInfo structure around an object based on a given table schema
 func NewInfo(tableName string, table *ovsdb.TableSchema, obj any) (*Info, error) {
 	objPtrVal := reflect.ValueOf(obj)
-	if objPtrVal.Type().Kind() != reflect.Ptr {
+	if objPtrVal.Type().Kind() != reflect.Pointer {
 		return nil, ovsdb.NewErrWrongType("NewMapperInfo", "pointer to a struct", obj)
 	}
 	objVal := reflect.Indirect(objPtrVal)
@@ -176,4 +177,37 @@ func NewInfo(tableName string, table *ovsdb.TableSchema, obj any) (*Info, error)
 			TableName:   tableName,
 		},
 	}, nil
+}
+
+func (i *Info) ColumnsByPtr(fields ...any) ([]string, error) {
+	var columns []string
+	if len(fields) == 0 {
+		return nil, nil
+	}
+	// Use user-provided field pointers, with validation
+	columnSet := make(map[string]struct{}, len(fields))
+	columns = make([]string, 0, len(fields))
+
+	for _, field := range fields {
+		colName, err := i.ColumnByPtr(field)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get column name for field pointer: %w", err)
+		}
+		if _, ok := columnSet[colName]; !ok {
+			columns = append(columns, colName)
+			columnSet[colName] = struct{}{}
+		}
+	}
+	return columns, nil
+}
+
+func (i *Info) ColumnsByPtrWithUUID(fields ...any) ([]string, error) {
+	columns, err := i.ColumnsByPtr(fields...)
+	if err != nil {
+		return nil, err
+	}
+	if slices.Contains(columns, "_uuid") {
+		return columns, nil
+	}
+	return append(columns, "_uuid"), nil
 }
