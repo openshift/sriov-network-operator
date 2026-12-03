@@ -65,6 +65,13 @@ type Client interface {
 	NewMonitor(...MonitorOption) *Monitor
 	CurrentEndpoint() string
 	API
+	// GetSelectResultsByIndex parses the result of the select operation indicated by
+	// the 0-based index from the transaction results of the provided operations.
+	GetSelectResultsByIndex(ops []ovsdb.Operation, results []ovsdb.OperationResult, target interface{}, index int) error
+
+	// GetSelectResults parses the result of the first select operation from the
+	// transaction results of the provided operations.
+	GetSelectResults(ops []ovsdb.Operation, results []ovsdb.OperationResult, target interface{}) error
 }
 
 type bufferedUpdate struct {
@@ -394,7 +401,12 @@ func (o *ovsdbClient) tryEndpoint(ctx context.Context, u *url.URL) (string, erro
 				db.cacheMutex.Unlock()
 				return "", err
 			}
-			db.api = newAPI(db.cache, o.logger, o.options.validateModel)
+			dbNameForWait := dbName
+			dbForWait := db
+			db.api = newAPI(db.cache, o.logger, o.options.validateModel, func(ctx context.Context) func() {
+				waitForCacheConsistent(ctx, dbForWait, o.logger, dbNameForWait)
+				return dbForWait.cacheMutex.RUnlock
+			})
 		}
 		db.cacheMutex.Unlock()
 	}
@@ -590,6 +602,13 @@ func (o *ovsdbClient) CurrentEndpoint() string {
 // server has disconnected
 func (o *ovsdbClient) DisconnectNotify() chan struct{} {
 	return o.disconnect
+}
+
+// isShutdown returns true if the client is in the process of shutting down
+func (o *ovsdbClient) isShutdown() bool {
+	o.shutdownMutex.Lock()
+	defer o.shutdownMutex.Unlock()
+	return o.shutdown
 }
 
 // RFC 7047 : Section 4.1.6 : Echo
@@ -824,7 +843,7 @@ func (o *ovsdbClient) transact(ctx context.Context, dbName string, skipChWrite b
 	}
 
 	args := ovsdb.NewTransactArgs(dbName, operation...)
-	if o.rpcClient == nil {
+	if o.rpcClient == nil || o.isShutdown() {
 		return nil, ErrNotConnected
 	}
 	dbgLogger := logger.WithValues("database", dbName).V(4)
@@ -865,7 +884,7 @@ func (o *ovsdbClient) MonitorCancel(ctx context.Context, cookie MonitorCookie) e
 	args := ovsdb.NewMonitorCancelArgs(cookie)
 	o.rpcMutex.Lock()
 	defer o.rpcMutex.Unlock()
-	if o.rpcClient == nil {
+	if o.rpcClient == nil || o.isShutdown() {
 		return ErrNotConnected
 	}
 	err := o.rpcClient.CallWithContext(ctx, "monitor_cancel", args, &reply)
@@ -920,7 +939,7 @@ func (o *ovsdbClient) monitor(ctx context.Context, cookie MonitorCookie, reconne
 		o.rpcMutex.RLock()
 		defer o.rpcMutex.RUnlock()
 	}
-	if o.rpcClient == nil {
+	if o.rpcClient == nil || o.isShutdown() {
 		return ErrNotConnected
 	}
 	if len(monitor.Errors) != 0 {
@@ -1076,7 +1095,7 @@ func (o *ovsdbClient) Echo(ctx context.Context) error {
 	var reply []any
 	o.rpcMutex.RLock()
 	defer o.rpcMutex.RUnlock()
-	if o.rpcClient == nil {
+	if o.rpcClient == nil || o.isShutdown() {
 		return ErrNotConnected
 	}
 	err := o.rpcClient.CallWithContext(ctx, "echo", args, &reply)
@@ -1084,6 +1103,7 @@ func (o *ovsdbClient) Echo(ctx context.Context) error {
 		if err == rpc2.ErrShutdown {
 			return ErrNotConnected
 		}
+		return err
 	}
 	if !reflect.DeepEqual(args, reply) {
 		return fmt.Errorf("incorrect server response: %v, %v", args, reply)
@@ -1231,14 +1251,15 @@ func (o *ovsdbClient) handleDisconnectNotification() {
 	<-o.rpcClient.DisconnectNotify()
 	// close the stopCh, which will stop the cache event processor
 	close(o.stopCh)
-	if o.trafficSeen != nil {
-		close(o.trafficSeen)
-	}
 	o.metrics.numDisconnects.Inc()
 	// wait for client related handlers to shutdown
 	o.handlerShutdown.Wait()
 	o.rpcMutex.Lock()
-	if o.options.reconnect && !o.shutdown {
+	// trafficSeen may still have senders from transactions that hold rpcMutex
+	// for reading. stopCh also stops the inactivity handler, so trafficSeen
+	// must remain open until those transactions have completed.
+	o.trafficSeen = nil
+	if o.options.reconnect && !o.isShutdown() {
 		o.rpcClient = nil
 		o.rpcMutex.Unlock()
 		suppressionCounter := 1
@@ -1401,10 +1422,7 @@ func hasMonitors(db *database) bool {
 
 // Get implements the API interface's Get function
 func (o *ovsdbClient) Get(ctx context.Context, model model.Model) error {
-	primaryDB := o.primaryDB()
-	waitForCacheConsistent(ctx, primaryDB, o.logger, o.primaryDBName)
-	defer primaryDB.cacheMutex.RUnlock()
-	return primaryDB.api.Get(ctx, model)
+	return o.primaryDB().api.Get(ctx, model)
 }
 
 // Create implements the API interface's Create function
@@ -1414,10 +1432,7 @@ func (o *ovsdbClient) Create(models ...model.Model) ([]ovsdb.Operation, error) {
 
 // List implements the API interface's List function
 func (o *ovsdbClient) List(ctx context.Context, result any) error {
-	primaryDB := o.primaryDB()
-	waitForCacheConsistent(ctx, primaryDB, o.logger, o.primaryDBName)
-	defer primaryDB.cacheMutex.RUnlock()
-	return primaryDB.api.List(ctx, result)
+	return o.primaryDB().api.List(ctx, result)
 }
 
 // Where implements the API interface's Where function
@@ -1438,4 +1453,139 @@ func (o *ovsdbClient) WhereAll(m model.Model, conditions ...model.Condition) Con
 // WhereCache implements the API interface's WhereCache function
 func (o *ovsdbClient) WhereCache(predicate any) ConditionalAPI {
 	return o.primaryDB().api.WhereCache(predicate)
+}
+
+// WhereCacheByUUIDs implements the API interface's WhereCacheByUUIDs function
+func (o *ovsdbClient) WhereCacheByUUIDs(predicate any, uuids ...string) ConditionalAPI {
+	return o.primaryDB().api.WhereCacheByUUIDs(predicate, uuids...)
+}
+
+// Select implements the API interface's Select function
+func (o *ovsdbClient) Select(m model.Model, fields ...any) ([]ovsdb.Operation, error) {
+	return o.primaryDB().api.Select(m, fields...)
+}
+
+// GetSelectResultsByIndex parses the results of a transaction containing select operations
+// and populates the target slice with the specified select query's results.
+// The index parameter specifies which select query to retrieve (0-based).
+// Use index=0 for single select queries (WhereAny, WhereCache, etc.).
+func (o *ovsdbClient) GetSelectResultsByIndex(ops []ovsdb.Operation, results []ovsdb.OperationResult, target interface{}, index int) error {
+	if len(ops) != len(results) {
+		return fmt.Errorf("number of operations (%d) and results (%d) must match", len(ops), len(results))
+	}
+
+	// Validate target parameter
+	slicePtr := reflect.ValueOf(target)
+	if slicePtr.Type().Kind() != reflect.Pointer || slicePtr.IsNil() {
+		return &ErrWrongType{slicePtr.Type(), "target must be a non-nil pointer to a slice of models"}
+	}
+
+	sliceVal := reflect.Indirect(slicePtr)
+	if sliceVal.Type().Kind() != reflect.Slice {
+		return &ErrWrongType{slicePtr.Type(), "target must be a pointer to a slice of models"}
+	}
+
+	// GetSelectResultsByIndex only accepts a pointer to a slice of pointers to models
+	modelType := sliceVal.Type().Elem()
+	if modelType.Kind() != reflect.Pointer {
+		return &ErrWrongType{slicePtr.Type(), "target must be a pointer to a slice of model pointers"}
+	}
+	modelType = modelType.Elem()
+
+	o.primaryDB().modelMutex.RLock()
+	dbModel := o.primaryDB().model
+	o.primaryDB().modelMutex.RUnlock()
+
+	// Determine the target table name from the model type
+	dummyModel := reflect.New(modelType).Interface().(model.Model)
+	info, err := dbModel.NewModelInfo(dummyModel)
+	if err != nil {
+		return fmt.Errorf("failed to get model info for target type: %w", err)
+	}
+	targetTable := info.Metadata.TableName
+
+	// Create a map to store merged rows (deduplicated by UUID)
+	mergedRows := make(map[string]ovsdb.Row)
+	mergeRows := func(result ovsdb.OperationResult) error {
+		if result.Error != "" {
+			return fmt.Errorf("operation error: %s: %s", result.Error, result.Details)
+		}
+
+		for _, row := range result.Rows {
+			uuidVal, ok := row["_uuid"]
+			if !ok {
+				return fmt.Errorf("failed to get UUID from row: %v", row)
+			}
+			uuid, ok := uuidVal.(ovsdb.UUID)
+			if !ok {
+				return fmt.Errorf("failed to cast UUID from row: %v", row)
+			}
+			// Deduplicate by UUID - later results overwrite earlier ones
+			// Note different results may have different selected columns
+			mergedRows[uuid.GoUUID] = row
+		}
+		return nil
+	}
+
+	// Single pass to find and collect results for the target index
+	currentIndex := -1
+	var currentCorrelationID string
+	for i, op := range ops {
+		if op.Op != ovsdb.OperationSelect || op.Table != targetTable {
+			continue
+		}
+
+		correlationID := ovsdb.GetCorrelationID(op)
+		if correlationID != currentCorrelationID {
+			currentIndex++
+			currentCorrelationID = correlationID
+		}
+
+		if currentIndex < index {
+			continue
+		}
+		if currentIndex > index {
+			break
+		}
+
+		err := mergeRows(results[i])
+		if err != nil {
+			return err
+		}
+	}
+
+	if currentIndex < index {
+		return fmt.Errorf("index %d is out of range: found %d query groups for table '%s'",
+			index, currentIndex+1, targetTable)
+	}
+
+	// Populate the target slice with optimized memory allocation
+	resultCount := len(mergedRows)
+
+	// Pre-allocate slice with exact capacity to avoid repeated allocations
+	if sliceVal.IsNil() || sliceVal.Cap() < resultCount {
+		sliceVal.Set(reflect.MakeSlice(sliceVal.Type(), resultCount, resultCount))
+	} else {
+		// Reuse existing slice but set to exact length
+		sliceVal.SetLen(resultCount)
+	}
+
+	// Use index-based assignment to avoid append overhead
+	var i int
+	for uuid, row := range mergedRows {
+		model, err := model.CreateModel(dbModel, targetTable, &row, uuid)
+		if err != nil {
+			return fmt.Errorf("failed to create model: %w", err)
+		}
+		sliceVal.Index(i).Set(reflect.ValueOf(model))
+		i++
+	}
+
+	return nil
+}
+
+// GetSelectResults parses select operation results from a transaction.
+// Equivalent to GetSelectResultsByIndex with index 0 (first select query)
+func (o *ovsdbClient) GetSelectResults(ops []ovsdb.Operation, results []ovsdb.OperationResult, target interface{}) error {
+	return o.GetSelectResultsByIndex(ops, results, target, 0)
 }

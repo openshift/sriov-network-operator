@@ -225,6 +225,18 @@ type AlertmanagerSpecApplyConfiguration struct {
 	ClusterPushpullInterval *monitoringv1.GoDuration `json:"clusterPushpullInterval,omitempty"`
 	// clusterPeerTimeout defines the timeout for cluster peering.
 	ClusterPeerTimeout *monitoringv1.GoDuration `json:"clusterPeerTimeout,omitempty"`
+	// clusterPeerName defines the name that this Alertmanager instance uses to
+	// advertise itself to other cluster peers (the `--cluster.peer-name` flag,
+	// available since Alertmanager v0.30.0).
+	//
+	// If not set, the operator defaults to the pod's name (`$(POD_NAME)`),
+	// which is injected via the Kubernetes downward API. Setting this field
+	// lets you override that default with either a literal value or a string
+	// referencing environment variables that are already available in the
+	// Alertmanager container (for example `$(POD_NAME).$(NAMESPACE)`).
+	//
+	// / It requires Alertmanager >= 0.30.0.
+	ClusterPeerName *string `json:"clusterPeerName,omitempty"`
 	// portName defines the port's name for the pods and governing service.
 	// Defaults to `web`.
 	PortName *string `json:"portName,omitempty"`
@@ -239,6 +251,24 @@ type AlertmanagerSpecApplyConfiguration struct {
 	// alertmanagerConfigMatcherStrategy defines how AlertmanagerConfig objects
 	// process incoming alerts.
 	AlertmanagerConfigMatcherStrategy *AlertmanagerConfigMatcherStrategyApplyConfiguration `json:"alertmanagerConfigMatcherStrategy,omitempty"`
+	// alertmanagerConfigFileSystemMode defines how the operator handles
+	// AlertmanagerConfig resources which have references to the Alertmanager
+	// container's filesystem (as opposed to secret key references). Users
+	// controlling the receiver's service may create an AlertmanagerConfig
+	// resource with a reference to a container's file (for instance using
+	// `botTokenFile` for the Telegram receiver) and exfiltrate sensitive
+	// content from files located in the Alertmanager container.
+	//
+	// Supported values are:
+	// - "DenyAll" denies any AlertmanagerConfig resource referencing files from the container's filesystem, non-compliant resources are rejected.
+	// - "FromAlertmanagerConfigMatcherStrategy" uses the `alertmanagerConfigNamespaceSelector` field to make a decision
+	// - When `alertmanagerConfigNamespaceSelector` is "None", it is equivalent to "AllowAll"
+	// - When `alertmanagerConfigNamespaceSelector` is "OnNamespaceExceptForAlertmanagerNamespace", it is equivalent to "AllowAll" for the AlertmanagerConfig resources located in the Alertmanager's namespace and "DenyAll" for all other resources.
+	// - When `alertmanagerConfigNamespaceSelector` is "OnNamespace", it is equivalent to "AllowAll" for the main AlertmanagerConfig resource (defined in `.spec.alertmanagerConfig.name`) and "DenyAll" for all other resources.
+	// - "AllowAll" allows any AlertmanagerConfig resource to reference files from the container's filesystem (use with caution).
+	//
+	// By default, the operator uses the "FromAlertmanagerConfigMatcherStrategy" mode.
+	AlertmanagerConfigFileSystemMode *monitoringv1.AlertmanagerConfigFileSystemMode `json:"alertmanagerConfigFileSystemMode,omitempty"`
 	// minReadySeconds defines the minimum number of seconds for which a newly
 	// created pod should be ready without any of its container crashing for it
 	// to be considered available.
@@ -709,6 +739,14 @@ func (b *AlertmanagerSpecApplyConfiguration) WithClusterPeerTimeout(value monito
 	return b
 }
 
+// WithClusterPeerName sets the ClusterPeerName field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ClusterPeerName field is set to the value of the last call.
+func (b *AlertmanagerSpecApplyConfiguration) WithClusterPeerName(value string) *AlertmanagerSpecApplyConfiguration {
+	b.ClusterPeerName = &value
+	return b
+}
+
 // WithPortName sets the PortName field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the PortName field is set to the value of the last call.
@@ -746,6 +784,14 @@ func (b *AlertmanagerSpecApplyConfiguration) WithAlertmanagerConfigNamespaceSele
 // If called multiple times, the AlertmanagerConfigMatcherStrategy field is set to the value of the last call.
 func (b *AlertmanagerSpecApplyConfiguration) WithAlertmanagerConfigMatcherStrategy(value *AlertmanagerConfigMatcherStrategyApplyConfiguration) *AlertmanagerSpecApplyConfiguration {
 	b.AlertmanagerConfigMatcherStrategy = value
+	return b
+}
+
+// WithAlertmanagerConfigFileSystemMode sets the AlertmanagerConfigFileSystemMode field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the AlertmanagerConfigFileSystemMode field is set to the value of the last call.
+func (b *AlertmanagerSpecApplyConfiguration) WithAlertmanagerConfigFileSystemMode(value monitoringv1.AlertmanagerConfigFileSystemMode) *AlertmanagerSpecApplyConfiguration {
+	b.AlertmanagerConfigFileSystemMode = &value
 	return b
 }
 
