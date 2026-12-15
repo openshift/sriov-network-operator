@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -xeo pipefail
 
-OCP_VERSION=${OCP_VERSION:-4.22.3}
+OCP_VERSION=${OCP_VERSION:-5.0.4}
 OCP_RELEASE_TYPE=${OCP_RELEASE_TYPE:-stable}
 cluster_name=${CLUSTER_NAME:-ocp-virt}
 domain_name=lab
@@ -523,8 +523,14 @@ host() {
     -- chroot /host bash -ceu '"$@"; echo MOCK_SMARTNIC_HOST_OK' -- "$@" | tee "$log"
   [[ $(tail -n 1 "$log") == MOCK_SMARTNIC_HOST_OK ]] || fail "Node command failed on $node; see $log"
 }
-  toolkit=$(oc get is -n openshift driver-toolkit -o jsonpath='{.status.tags[?(@.tag=="latest")].items[0].dockerImageReference}')
-  [[ $toolkit == *@sha256:* ]] || fail 'Driver Toolkit digest is unavailable.'
+  toolkit_tag=latest
+  if [[ $kernel == *.el10[._]* ]]; then
+    toolkit_tag=latest-rhel-10
+  fi
+  toolkit=$(oc get is -n openshift driver-toolkit -o json | jq -r --arg tag "$toolkit_tag" '
+    .status.tags[] | select(.tag == $tag) | .items[0].dockerImageReference')
+  [[ $toolkit == *@sha256:* ]] || fail "Driver Toolkit digest is unavailable for tag $toolkit_tag (worker kernel $kernel)."
+  echo "Building mock driver for $kernel with driver-toolkit:$toolkit_tag ($toolkit)"
   registry=$(oc get route -n openshift-image-registry default-route -o jsonpath='{.spec.host}')
   [[ $registry =~ ^[a-zA-Z0-9.-]+$ ]] || fail 'Internal registry route is unavailable.'
   oc create namespace "$ns" --dry-run=client -o yaml | oc apply -f -
