@@ -154,6 +154,34 @@ if ! $ready; then
     exit 1
 fi
 
+# TODO: Remove this workaround once the CI payload's CNO grants Multus DRA read access.
+# Bind a separate role to the subjects CNO uses for Multus in this cluster.
+multus_subjects=$(kubectl get clusterrolebinding multus-group multus-non-identity-enabled \
+  --ignore-not-found -o json | jq -ce '
+    [.items[] | select(.roleRef.kind == "ClusterRole" and .roleRef.name == "multus") | .subjects[]]
+    | unique | select(length > 0)')
+cat <<EOF | kubectl apply -f -
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sriov-conformance-multus-dra
+rules:
+# Match the Multus DRA permissions introduced in https://github.com/k8snetworkplumbingwg/multus-cni/pull/1492
+- apiGroups: ["resource.k8s.io"]
+  resources: ["resourceclaims", "resourceclaims/status", "resourceslices"]
+  verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: sriov-conformance-multus-dra
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: sriov-conformance-multus-dra
+subjects: ${multus_subjects}
+EOF
+
 echo "## label cluster workers as sriov capable"
 for ((num=0; num<NUM_OF_WORKERS; num++))
 do
