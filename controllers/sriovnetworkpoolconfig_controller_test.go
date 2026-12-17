@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"sync"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -140,6 +141,52 @@ var _ = Describe("SriovNetworkPoolConfig controller", Ordered, func() {
 				}
 				return nil
 			}, util.APITimeout, util.RetryInterval).Should(Succeed())
+		})
+
+		It("should ignore a pool config created outside the operator namespace", func() {
+			if vars.ClusterType != consts.ClusterTypeOpenshift {
+				Skip("test should only be executed with openshift cluster type")
+			}
+
+			mcpName := "worker-hwoffload-tenant"
+			mcName := "00-" + mcpName + "-" + consts.OVSHWOLMachineConfigNameSuffix
+
+			mcp := &mcfgv1.MachineConfigPool{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: mcpName,
+				},
+				Spec: mcfgv1.MachineConfigPoolSpec{
+					NodeSelector: &metav1.LabelSelector{
+						MatchLabels: map[string]string{
+							"node-role.kubernetes.io/worker": "",
+						},
+					},
+				},
+			}
+			err := k8sClient.Create(ctx, mcp)
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() {
+				err := k8sClient.Delete(ctx, mcp)
+				Expect(err).ToNot(HaveOccurred())
+			})
+
+			config := &sriovnetworkv1.SriovNetworkPoolConfig{}
+			config.SetNamespace("default")
+			config.SetName("ovs-hw-offload-tenant")
+			config.Spec.OvsHardwareOffloadConfig = &sriovnetworkv1.OvsHardwareOffloadConfig{
+				Name: mcpName,
+			}
+			err = k8sClient.Create(ctx, config)
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() {
+				err := k8sClient.Delete(ctx, config)
+				Expect(err).ToNot(HaveOccurred())
+			})
+
+			Consistently(func() bool {
+				mc := &mcfgv1.MachineConfig{}
+				return errors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: mcName, Namespace: "default"}, mc))
+			}, 10*time.Second, time.Second).Should(BeTrue())
 		})
 	})
 })

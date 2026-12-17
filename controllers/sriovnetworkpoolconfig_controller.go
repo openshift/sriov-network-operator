@@ -61,9 +61,13 @@ func (r *SriovNetworkPoolConfigReconciler) Reconcile(ctx context.Context, req ct
 
 	logger.Info("Reconciling")
 
-	// Fetch SriovNetworkPoolConfig
+	// Fetch SriovNetworkPoolConfig. Always look it up in the operator
+	// namespace: spec.ovsHardwareOffloadConfig.name targets an arbitrary
+	// MachineConfigPool and the resulting MachineConfig reboots every node
+	// in that pool, so objects created in other namespaces must never be
+	// reconciled here, independently of the cache wiring.
 	instance := &sriovnetworkv1.SriovNetworkPoolConfig{}
-	err := r.Get(ctx, req.NamespacedName, instance)
+	err := r.Get(ctx, types.NamespacedName{Namespace: vars.Namespace, Name: req.NamespacedName.Name}, instance)
 	if err != nil {
 		if errors.IsNotFound(err) {
 			// Request object not found, could have been deleted after reconcile request.
