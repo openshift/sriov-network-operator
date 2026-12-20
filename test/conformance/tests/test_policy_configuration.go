@@ -3,7 +3,6 @@ package tests
 import (
 	"context"
 	"fmt"
-	"os"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -132,11 +131,7 @@ var _ = Describe("[sriov] operator", Ordered, func() {
 						Skip("Test unsuitable to be run in discovery mode")
 					}
 
-					if os.Getenv("SRIOV_SOFTWARE_VFIO") == "true" {
-						vfioNode, vfioNic = sriovInfos.FindOneSoftwareVfioSriovDevice()
-					} else {
-						vfioNode, vfioNic = sriovInfos.FindOneVfioSriovDevice()
-					}
+					vfioNode, vfioNic = sriovInfos.FindOneVfioSriovDevice()
 					if vfioNode == "" {
 						Skip("skip test as no vfio-pci capable PF was found")
 					}

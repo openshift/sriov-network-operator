@@ -1,31 +1,24 @@
-# Kubernetes virtual test NIC
+# Kubernetes software SR-IOV test backend
 
-Copied without driver changes from `kubevirtci` commit
-`68a05a071c241c53909469487feb2fe480201214`, directory
-`cluster-up/cluster/sriov-e1000` (the six software SR-IOV commits ending there).
-Source file licensing notices are preserved.
+Imported from kubevirtci commit `68a05a071c241c53909469487feb2fe480201214`.
+Driver changes after the import are maintained in this repository.
 
-`hack/run-e2e-conformance-virtual-cluster.sh` installs this module on each
-Kubernetes worker after reboot. QEMU provides a virtio management NIC and
-retains the existing netdevice and optional switchdev test PFs. The module creates PF `sriov0` (`e1a5:1000`) and seven VFs (`e1a5:100e`). The
-runner registers these IDs in the deployed operator's supported NIC ConfigMap.
-The installer builds against the worker's exact kernel, installs the module,
-and enables `kubevirtci-e1000.service` to recreate VFs on boot.
+The Kubernetes virtual runner uses `sriov0` for netdevice, VFIO and switchdev
+tests. QEMU supplies virtio management and test-wire NICs, with no igb devices.
+The test-wire NIC is named `sriovext0` and connects the module's `sriovwire0`
+port to the shared test network through a dedicated Linux bridge. Management
+traffic stays on its own NIC. OpenShift retains its existing backend.
 
-Run the Kubernetes virtual runner as usual. Set `SKIP_TEST=true` to provision
-without running conformance, and `SKIP_DELETE=true` to retain the cluster.
-The OpenShift runner is unchanged.
+`CLUSTER_HAS_SOFTWARE_SRIOV=true` enables discovery of the synthetic PCI IDs
+and driver names. Existing traffic, VLAN and switchdev offload assertions
+remain in place. The runner installs matching kernel development packages,
+builds the module and enables its persistent systemd setup before testing.
+Use `SKIP_TEST=true` to provision only and `SKIP_DELETE=true` to retain nodes.
 
-This x86_64 module provides VFIO VFs presenting an e1000 NIC to guests. It
-supports traffic between VFs on the same worker and administrative MAC/VLAN
-controls. It has no host VF netdevices, inter-worker uplink or switchdev mode.
-The standalone VFIO policy/allocation test selects this PF when the runner
-exports `SRIOV_SOFTWARE_VFIO=true`. General netdevice discovery retains its
-`sriovtest0` filter; optional switchdev tests retain their mock PF. Tests that
-mix native VFIO and netdevice on one PF are incompatible with this backend:
-the module owns the `vfio-pci` name and cannot bind the native igb VFs. The full
-conformance suite is therefore not expected to pass with this module loaded.
+The original import only implements VFIO. The subsequent driver commits add
+host VF netdevices, legacy forwarding and switchdev support required by this
+runner adaptation. These commits must be used together.
 
-Use dedicated workers: the module owns the `vfio-pci` driver name and cannot
-coexist with native `vfio_pci`. Updating a loaded build requires a fresh node.
-Kernel development packages matching the running kernel must be available.
+Use dedicated x86_64 workers: this software backend owns the `vfio-pci` driver
+name and cannot coexist with native `vfio_pci`. Updating a loaded build requires
+a fresh node. This is a software test backend, not hardware acceleration.

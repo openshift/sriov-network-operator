@@ -48,6 +48,11 @@ func init() {
 		supportedSwitchdevDrivers = append(supportedSwitchdevDrivers, "mock_smartnic_pf")
 		supportedVFDrivers = append(supportedVFDrivers, "mock_smartnic_vf")
 	}
+	if os.Getenv("CLUSTER_HAS_SOFTWARE_SRIOV") == "true" {
+		supportedPFDrivers = append(supportedPFDrivers, "kubevirtci-e1000-pf")
+		supportedSwitchdevDrivers = append(supportedSwitchdevDrivers, "kubevirtci-e1000-pf")
+		supportedVFDrivers = append(supportedVFDrivers, "kubevirtci-e1000-vf")
+	}
 }
 
 // Name of environment variable to filter which decives can be discovered by FindSriovDevices and FindOneSriovDevice.
@@ -325,19 +330,6 @@ func (n *EnabledNodes) FindOneSriovNodeAndDevice() (string, *sriovv1.InterfaceEx
 	return "", nil, fmt.Errorf("can't find any SR-IOV devices in cluster's nodes: %w", errors.Join(errs...))
 }
 
-// FindOneSoftwareVfioSriovDevice selects the VFIO-only software PF independently
-// of the netdevice filter. Mixed netdevice/VFIO tests must use a native PF.
-func (n *EnabledNodes) FindOneSoftwareVfioSriovDevice() (string, sriovv1.InterfaceExt) {
-	for _, node := range n.Nodes {
-		for _, nic := range n.States[node].Status.Interfaces {
-			if nic.Driver == "kubevirtci-e1000-pf" && nic.Vendor == "e1a5" && nic.DeviceID == "1000" && nic.TotalVfs > 0 {
-				return node, nic
-			}
-		}
-	}
-	return "", sriovv1.InterfaceExt{}
-}
-
 // FindOneVfioSriovDevice retrieves a node with a valid sriov device for vfio
 func (n *EnabledNodes) FindOneVfioSriovDevice() (string, sriovv1.InterfaceExt) {
 	for _, node := range n.Nodes {
@@ -347,7 +339,7 @@ func (n *EnabledNodes) FindOneVfioSriovDevice() (string, sriovv1.InterfaceExt) {
 		}
 
 		for _, nic := range devices {
-			if nic.Vendor == intelVendorID && sriovv1.IsSupportedModel(nic.Vendor, nic.DeviceID) && nic.TotalVfs != 0 {
+			if (nic.Vendor == intelVendorID || (os.Getenv("CLUSTER_HAS_SOFTWARE_SRIOV") == "true" && nic.Driver == "kubevirtci-e1000-pf")) && sriovv1.IsSupportedModel(nic.Vendor, nic.DeviceID) && nic.TotalVfs != 0 {
 				return node, *nic
 			}
 		}

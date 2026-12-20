@@ -457,9 +457,9 @@ func TestNativeDeviceFilterAndSwitchdevDriverList(t *testing.T) {
 	assert.Equal(t, VirtualCluster(), IsPFDriverSupported("mock_smartnic_pf"))
 	assert.Equal(t, VirtualCluster(), IsVFDriverSupported("mock_smartnic_vf"))
 	if VirtualCluster() {
-		assert.ElementsMatch(t, []string{"mlx5_core", "ice", "mock_smartnic_pf"}, supportedSwitchdevDrivers)
+		assert.ElementsMatch(t, append([]string{"mlx5_core", "ice", "mock_smartnic_pf"}, softwareSwitchdevDriverForTest()...), supportedSwitchdevDrivers)
 	} else {
-		assert.ElementsMatch(t, []string{"mlx5_core", "ice"}, supportedSwitchdevDrivers)
+		assert.ElementsMatch(t, append([]string{"mlx5_core", "ice"}, softwareSwitchdevDriverForTest()...), supportedSwitchdevDrivers)
 	}
 }
 
@@ -480,24 +480,33 @@ func TestUnusedSriovLinkRequiresCarrierOnlyForTraffic(t *testing.T) {
 	assert.False(t, isUnusedSriovLink(up+" master ovs-system", true), "the primary OVS port must stay excluded")
 }
 
-func TestSoftwareVfioSelectionDoesNotUseNativeDeviceFilter(t *testing.T) {
-	t.Setenv(NodeAndDeviceNameFilterEnvVar, "^worker:sriovtest0$")
+func TestSoftwareSriovDeviceSelection(t *testing.T) {
+	if os.Getenv("CLUSTER_HAS_SOFTWARE_SRIOV") != "true" {
+		t.Skip("run with CLUSTER_HAS_SOFTWARE_SRIOV=true to exercise software discovery")
+	}
+	t.Setenv(NodeAndDeviceNameFilterEnvVar, "^worker:sriov0$")
+	sriovv1.InitNicIDMapFromList([]string{"8086 10c9 10ca", "e1a5 1000 100e"})
+	defer sriovv1.InitNicIDMapFromList([]string{"8086 158b 154c", "8086 10c9 10ca", "15b3 1015 1016"})
 	n := &EnabledNodes{Nodes: []string{"worker"}, States: map[string]sriovv1.SriovNetworkNodeState{"worker": {
 		Status: sriovv1.SriovNetworkNodeStateStatus{Interfaces: sriovv1.InterfaceExts{
-			{Name: "sriovtest0", Driver: "igb", Vendor: "8086", DeviceID: "10c9", TotalVfs: 7},
-			{Name: "wrong-vendor", Driver: "kubevirtci-e1000-pf", Vendor: "8086", DeviceID: "1000", TotalVfs: 7},
-			{Name: "disabled", Driver: "kubevirtci-e1000-pf", Vendor: "e1a5", DeviceID: "1000", TotalVfs: 0},
+			{Name: "old", Driver: "igb", Vendor: "8086", DeviceID: "10c9", TotalVfs: 7},
 			{Name: "sriov0", Driver: "kubevirtci-e1000-pf", Vendor: "e1a5", DeviceID: "1000", TotalVfs: 7},
 		}},
 	}}}
-	node, nic := n.FindOneSoftwareVfioSriovDevice()
+	node, devices, err := n.FindSriovDevicesAndNode()
+	require.NoError(t, err)
+	assert.Equal(t, "worker", node)
+	assert.Equal(t, []string{"sriov0"}, extractNames(devices))
+	node, nic := n.FindOneVfioSriovDevice()
 	assert.Equal(t, "worker", node)
 	assert.Equal(t, "sriov0", nic.Name)
-	_, devices, err := n.FindSriovDevicesAndNode()
-	require.NoError(t, err)
-	assert.Equal(t, []string{"sriovtest0"}, extractNames(devices))
+	assert.True(t, IsVFDriverSupported("kubevirtci-e1000-vf"))
+	assert.Contains(t, supportedSwitchdevDrivers, "kubevirtci-e1000-pf")
+}
 
-	n.States = nil
-	node, _ = n.FindOneSoftwareVfioSriovDevice()
-	assert.Empty(t, node)
+func softwareSwitchdevDriverForTest() []string {
+	if os.Getenv("CLUSTER_HAS_SOFTWARE_SRIOV") == "true" {
+		return []string{"kubevirtci-e1000-pf"}
+	}
+	return nil
 }

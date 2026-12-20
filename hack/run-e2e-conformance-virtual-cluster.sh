@@ -16,15 +16,8 @@ source "$here/run-e2e-conformance-common"
 NUM_OF_WORKERS=${NUM_OF_WORKERS:-2}
 total_number_of_nodes=$((1 + NUM_OF_WORKERS))
 
-# Optional switchdev mock driver, installed from the repository's main branch.
-MOCK_SMARTNIC_REPO=${MOCK_SMARTNIC_REPO:-}
-declare -A MOCK_SMARTNIC_BOOTS=()
 SOFTWARE_SRIOV_DIR="$here/sriov-e1000"
-export SRIOV_SOFTWARE_VFIO=true
-if [[ -n $MOCK_SMARTNIC_REPO ]]; then
-  validate_mock_driver_repo "$MOCK_SMARTNIC_REPO"
-  export DEV_MODE=TRUE
-fi
+export CLUSTER_HAS_SOFTWARE_SRIOV=true
 
 ## Global configuration
 export NAMESPACE="sriov-network-operator"
@@ -43,7 +36,7 @@ export MULTUS_NAMESPACE="kube-system"
 
 
 check_requirements() {
-  for cmd in kcli virsh virt-edit podman make go python3 timeout tar; do
+  for cmd in kcli podman make go timeout tar; do
     if ! command -v "$cmd" &> /dev/null; then
       echo "$cmd is not available"
       exit 1
@@ -91,10 +84,9 @@ autolabeller: false
 vmrules:
 EOF
 
-# Pin the roles by MAC: secondary native SR-IOV, third mock switchdev.
+# A virtio wire carries test traffic; the software module supplies all SR-IOV devices.
 for ((num=0; num<NUM_OF_WORKERS; num++)); do
-  printf -v native_mac '52:54:00:fa:%02x:02' "$num"
-  printf -v mock_mac '52:54:00:fa:%02x:03' "$num"
+  printf -v uplink_mac '52:54:00:fa:%02x:02' "$num"
   cat <<EOF >> ./${cluster_name}-plan.yaml
   - $cluster_name-worker-$num$:
       nets:
@@ -102,15 +94,8 @@ for ((num=0; num<NUM_OF_WORKERS; num++)); do
           type: virtio
           numa: 0
         - name: $cluster_name
-          type: igb
-          mac: $native_mac
-          vfio: true
-          noconf: true
-          numa: 1
-        - name: $cluster_name
-          type: igb
-          mac: $mock_mac
-          vfio: true
+          type: virtio
+          mac: $uplink_mac
           noconf: true
           numa: 1
       numcpus: 6
@@ -125,8 +110,8 @@ for ((num=0; num<NUM_OF_WORKERS; num++)); do
 EOF
 done
 
-# The MAC-scoped udev rule gives the native test PF a stable name.
-export SRIOV_NODE_AND_DEVICE_NAME_FILTER="^.*:sriovtest0$"
+# All test selectors use the software PF.
+export SRIOV_NODE_AND_DEVICE_NAME_FILTER="^.*:sriov0$"
 
 kcli create cluster generic --paramfile ./${cluster_name}-plan.yaml $cluster_name
 
@@ -189,14 +174,14 @@ EOF
 
 function update_host() {
     node_name=$1
-    native_mac=${2:-}
+    uplink_mac=${2:-}
     kcli ssh $node_name << EOF
 sudo su
 echo '$insecure_registry' > /etc/containers/registries.conf.d/003-internal.conf
 systemctl restart crio
 
-if [[ -n "$native_mac" ]]; then
-  echo 'SUBSYSTEM=="net", ACTION=="add", ATTR{address}=="$native_mac", NAME="sriovtest0"' > /etc/udev/rules.d/70-sriov-native-test.rules
+if [[ -n "$uplink_mac" ]]; then
+  echo 'SUBSYSTEM=="net", ACTION=="add", ATTR{address}=="$uplink_mac", NAME="sriovext0"' > /etc/udev/rules.d/70-sriov-wire.rules
 fi
 
 echo '[connection]
@@ -204,7 +189,7 @@ id=multi
 type=ethernet
 [ethernet]
 [match]
-driver=igbvf;
+driver=kubevirtci-e1000-vf;
 [ipv4]
 method=disabled
 [ipv6]
@@ -273,90 +258,23 @@ EOF
 
 }
 
+declare -A WORKER_BOOTS=()
 update_host $cluster_name-ctlplane-0
 for ((num=0; num<NUM_OF_WORKERS; num++))
 do
-  printf -v native_mac '52:54:00:fa:%02x:02' "$num"
-  update_host "$cluster_name-worker-$num" "$native_mac"
+  printf -v uplink_mac '52:54:00:fa:%02x:02' "$num"
+  update_host "$cluster_name-worker-$num" "$uplink_mac"
   boot=$(timeout 20 kcli ssh "$cluster_name-worker-$num" cat /proc/sys/kernel/random/boot_id)
   [[ $boot =~ ^[0-9a-f-]{36}$ ]] || { echo 'Cannot record worker boot ID' >&2; exit 1; }
-  MOCK_SMARTNIC_BOOTS[$cluster_name-worker-$num]=$boot
+  WORKER_BOOTS[$cluster_name-worker-$num]=$boot
   sleep 5
   kcli ssh $cluster_name-worker-$num sudo reboot || true
 done
 
-# Attest the native secondary and mock third NICs, then resolve their exact MACs.
-# Never choose a PF by interface order or vendor ID: management can also use igb.
-function setup_mock_smartnic() {
-  local vm=$1 native_mac=$2 mock_mac=$3 mac args attempt boot ready=false
-  # Inspect the libvirt domain XML on the host: refuse VMs with PCI passthrough, and
-  # require exactly two igb NICs on the cluster network whose MACs are the expected
-  # native and mock ones. Prints the mock NIC MAC, used to find its PF in the guest.
-  mac=$(python3 - "$vm" "$cluster_name" "$native_mac" "$mock_mac" <<'PYXML'
-import subprocess, sys, xml.etree.ElementTree as ET
-vm, network, native_mac, mock_mac = sys.argv[1:]
-# Match kcli's system connection regardless of the runner's virsh default.
-xml = ET.fromstring(subprocess.check_output(["virsh", "--connect", "qemu:///system", "dumpxml", vm]))
-net = ET.fromstring(subprocess.check_output(["virsh", "--connect", "qemu:///system", "net-dumpxml", network]))
-if xml.findall("./devices/hostdev") or xml.findall("./devices/interface[@type='hostdev']"):
-    raise SystemExit("Mock workers must not have PCI passthrough")
-bridge = net.find("bridge")
-nics = [nic for nic in xml.findall("./devices/interface")
-        if nic.find("model") is not None and nic.find("model").get("type") == "igb"
-        and nic.find("source") is not None
-        and (nic.find("source").get("network") == network or
-             (bridge is not None and nic.find("source").get("bridge") == bridge.get("name")))]
-macs = [nic.find("mac").get("address") for nic in nics]
-if sorted(macs) != sorted([native_mac, mock_mac]) or native_mac == mock_mac:
-    raise SystemExit("Need the two explicitly configured emulated igb test NICs")
-print(mock_mac)
-PYXML
-  ) || return 1
-  for ((attempt=0; attempt<60; attempt++)); do
-    boot=$(timeout 10 kcli ssh "$vm" cat /proc/sys/kernel/random/boot_id) || boot=
-    if [[ $boot =~ ^[0-9a-f-]{36}$ && $boot != "${MOCK_SMARTNIC_BOOTS[$vm]}" ]]; then ready=true; break; fi
-    sleep 5
-  done
-  $ready || { echo "Timed out waiting for $vm SSH" >&2; return 1; }
-  printf -v args '%q ' "$MOCK_SMARTNIC_REPO" "$mac" "$native_mac"
-  {
-    declare -f fetch_mock_driver_source
-    cat <<'WORKER'
-set -Eeuo pipefail
-repo=$1 mac=$2 native_mac=$3
-# Assert the regular-test filter refers to the attested native secondary PF.
-[[ $(cat /sys/class/net/sriovtest0/address) == "$native_mac" ]]
-[[ $(basename "$(readlink -f /sys/class/net/sriovtest0/device/driver)") == igb ]]
-[[ $(cat /sys/class/net/sriovtest0/device/sriov_numvfs) == 0 ]]
-# libvirt MAC attestation maps to exactly one PCI PF; the installer checks usage.
-names=()
-for path in /sys/class/net/*; do
-  [[ $(cat "$path/address") == "$mac" ]] && names+=("$path")
-done
-((${#names[@]} == 1))
-pf=$(basename "$(readlink -f "${names[0]}/device")")
-checkout=/var/tmp/switchdev-mock-driver
-[[ ! -e $checkout ]] || { echo "Refusing to overwrite $checkout" >&2; exit 1; }
-command -v git >/dev/null || dnf install -y git
-fetch_mock_driver_source "$repo" "$checkout"
-git -C "$checkout" rev-parse HEAD
-"$checkout/scripts/setup-worker.sh" --pf "$pf" --emulated-pf
-WORKER
-  } | timeout 900 kcli ssh "$vm" "sudo --preserve-env=SSH_CONNECTION bash -s -- $args"
-}
-
-if [[ -n $MOCK_SMARTNIC_REPO ]]; then
-  for ((num=0; num<NUM_OF_WORKERS; num++)); do
-    printf -v native_mac '52:54:00:fa:%02x:02' "$num"
-    printf -v mock_mac '52:54:00:fa:%02x:03' "$num"
-    setup_mock_smartnic "$cluster_name-worker-$num" "$native_mac" "$mock_mac"
-  done
-fi
-
-# Install our VFIO-only PF beside the native netdevice and optional switchdev PFs.
+# Install the software PF and its native/VFIO/switchdev backends.
 for ((num=0; num<NUM_OF_WORKERS; num++)); do
   worker=$cluster_name-worker-$num
-  boot=${MOCK_SMARTNIC_BOOTS[$worker]}
+  boot=${WORKER_BOOTS[$worker]}
   ready=false
   for ((attempt=0; attempt<60; attempt++)); do
     current_boot=$(timeout 10 kcli ssh "$worker" cat /proc/sys/kernel/random/boot_id) || current_boot=
@@ -369,8 +287,8 @@ for ((num=0; num<NUM_OF_WORKERS; num++)); do
   $ready || { echo "Timed out waiting for $worker reboot" >&2; exit 1; }
   tar -C "$SOFTWARE_SRIOV_DIR" -czf - \
     install.sh setup_vfs.sh module/Makefile module/testnic.h \
-    module/pci.c module/pf.c module/vfio.c module/e1000.c |
-    timeout 900 kcli ssh "$worker" "sudo bash -ceu 'mkdir -p /var/tmp/sriov-e1000; tar xzf - -C /var/tmp/sriov-e1000; bash /var/tmp/sriov-e1000/install.sh'"
+    module/pci.c module/pf.c module/vfio.c module/e1000.c module/netdev.c module/eswitch.c |
+    timeout 900 kcli ssh "$worker" "sudo bash -ceu 'mkdir -p /var/tmp/sriov-e1000; tar xzf - -C /var/tmp/sriov-e1000; UPLINK=sriovext0 bash /var/tmp/sriov-e1000/install.sh'"
 done
 
 # remove the patch after multus bug is fixed
@@ -548,12 +466,6 @@ done
 
 # Deploy the sriov operator via helm
 hack/deploy-operator-helm.sh
-if [[ -n $MOCK_SMARTNIC_REPO ]]; then
-  # The Helm helper does not pass the shell's DEV_MODE into chart extraEnv.
-  kubectl -n "$NAMESPACE" set env deployment/sriov-network-operator DEV_MODE=TRUE
-  kubectl -n "$NAMESPACE" rollout status deployment/sriov-network-operator --timeout=400s
-fi
-
 # Keep synthetic test IDs out of the production chart's hardware support list.
 kubectl -n "$NAMESPACE" patch configmap supported-nic-ids --type=merge \
   -p '{"data":{"KubeVirtCI_software_e1000":"e1a5 1000 100e"}}'
