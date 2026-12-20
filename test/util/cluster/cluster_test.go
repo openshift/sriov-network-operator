@@ -479,3 +479,25 @@ func TestUnusedSriovLinkRequiresCarrierOnlyForTraffic(t *testing.T) {
 	assert.True(t, isUnusedSriovLink(up, true))
 	assert.False(t, isUnusedSriovLink(up+" master ovs-system", true), "the primary OVS port must stay excluded")
 }
+
+func TestSoftwareVfioSelectionDoesNotUseNativeDeviceFilter(t *testing.T) {
+	t.Setenv(NodeAndDeviceNameFilterEnvVar, "^worker:sriovtest0$")
+	n := &EnabledNodes{Nodes: []string{"worker"}, States: map[string]sriovv1.SriovNetworkNodeState{"worker": {
+		Status: sriovv1.SriovNetworkNodeStateStatus{Interfaces: sriovv1.InterfaceExts{
+			{Name: "sriovtest0", Driver: "igb", Vendor: "8086", DeviceID: "10c9", TotalVfs: 7},
+			{Name: "wrong-vendor", Driver: "kubevirtci-e1000-pf", Vendor: "8086", DeviceID: "1000", TotalVfs: 7},
+			{Name: "disabled", Driver: "kubevirtci-e1000-pf", Vendor: "e1a5", DeviceID: "1000", TotalVfs: 0},
+			{Name: "sriov0", Driver: "kubevirtci-e1000-pf", Vendor: "e1a5", DeviceID: "1000", TotalVfs: 7},
+		}},
+	}}}
+	node, nic := n.FindOneSoftwareVfioSriovDevice()
+	assert.Equal(t, "worker", node)
+	assert.Equal(t, "sriov0", nic.Name)
+	_, devices, err := n.FindSriovDevicesAndNode()
+	require.NoError(t, err)
+	assert.Equal(t, []string{"sriovtest0"}, extractNames(devices))
+
+	n.States = nil
+	node, _ = n.FindOneSoftwareVfioSriovDevice()
+	assert.Empty(t, node)
+}

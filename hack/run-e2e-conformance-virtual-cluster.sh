@@ -19,6 +19,8 @@ total_number_of_nodes=$((1 + NUM_OF_WORKERS))
 # Optional switchdev mock driver, installed from the repository's main branch.
 MOCK_SMARTNIC_REPO=${MOCK_SMARTNIC_REPO:-}
 declare -A MOCK_SMARTNIC_BOOTS=()
+SOFTWARE_SRIOV_DIR="$here/sriov-e1000"
+export SRIOV_SOFTWARE_VFIO=true
 if [[ -n $MOCK_SMARTNIC_REPO ]]; then
   validate_mock_driver_repo "$MOCK_SMARTNIC_REPO"
   export DEV_MODE=TRUE
@@ -41,7 +43,7 @@ export MULTUS_NAMESPACE="kube-system"
 
 
 check_requirements() {
-  for cmd in kcli virsh virt-edit podman make go python3 timeout; do
+  for cmd in kcli virsh virt-edit podman make go python3 timeout tar; do
     if ! command -v "$cmd" &> /dev/null; then
       echo "$cmd is not available"
       exit 1
@@ -97,9 +99,7 @@ for ((num=0; num<NUM_OF_WORKERS; num++)); do
   - $cluster_name-worker-$num$:
       nets:
         - name: k8s
-          type: igb
-          vfio: true
-          noconf: true
+          type: virtio
           numa: 0
         - name: $cluster_name
           type: igb
@@ -278,11 +278,9 @@ for ((num=0; num<NUM_OF_WORKERS; num++))
 do
   printf -v native_mac '52:54:00:fa:%02x:02' "$num"
   update_host "$cluster_name-worker-$num" "$native_mac"
-  if [[ -n $MOCK_SMARTNIC_REPO ]]; then
-    boot=$(timeout 20 kcli ssh "$cluster_name-worker-$num" cat /proc/sys/kernel/random/boot_id)
-    [[ $boot =~ ^[0-9a-f-]{36}$ ]] || { echo 'Cannot record worker boot ID' >&2; exit 1; }
-    MOCK_SMARTNIC_BOOTS[$cluster_name-worker-$num]=$boot
-  fi
+  boot=$(timeout 20 kcli ssh "$cluster_name-worker-$num" cat /proc/sys/kernel/random/boot_id)
+  [[ $boot =~ ^[0-9a-f-]{36}$ ]] || { echo 'Cannot record worker boot ID' >&2; exit 1; }
+  MOCK_SMARTNIC_BOOTS[$cluster_name-worker-$num]=$boot
   sleep 5
   kcli ssh $cluster_name-worker-$num sudo reboot || true
 done
@@ -354,6 +352,26 @@ if [[ -n $MOCK_SMARTNIC_REPO ]]; then
     setup_mock_smartnic "$cluster_name-worker-$num" "$native_mac" "$mock_mac"
   done
 fi
+
+# Install our VFIO-only PF beside the native netdevice and optional switchdev PFs.
+for ((num=0; num<NUM_OF_WORKERS; num++)); do
+  worker=$cluster_name-worker-$num
+  boot=${MOCK_SMARTNIC_BOOTS[$worker]}
+  ready=false
+  for ((attempt=0; attempt<60; attempt++)); do
+    current_boot=$(timeout 10 kcli ssh "$worker" cat /proc/sys/kernel/random/boot_id) || current_boot=
+    if [[ $current_boot =~ ^[0-9a-f-]{36}$ && $current_boot != "$boot" ]]; then
+      ready=true
+      break
+    fi
+    sleep 5
+  done
+  $ready || { echo "Timed out waiting for $worker reboot" >&2; exit 1; }
+  tar -C "$SOFTWARE_SRIOV_DIR" -czf - \
+    install.sh setup_vfs.sh module/Makefile module/testnic.h \
+    module/pci.c module/pf.c module/vfio.c module/e1000.c |
+    timeout 900 kcli ssh "$worker" "sudo bash -ceu 'mkdir -p /var/tmp/sriov-e1000; tar xzf - -C /var/tmp/sriov-e1000; bash /var/tmp/sriov-e1000/install.sh'"
+done
 
 # remove the patch after multus bug is fixed
 # https://github.com/k8snetworkplumbingwg/multus-cni/issues/1221
@@ -536,6 +554,10 @@ if [[ -n $MOCK_SMARTNIC_REPO ]]; then
   kubectl -n "$NAMESPACE" rollout status deployment/sriov-network-operator --timeout=400s
 fi
 
+# Keep synthetic test IDs out of the production chart's hardware support list.
+kubectl -n "$NAMESPACE" patch configmap supported-nic-ids --type=merge \
+  -p '{"data":{"KubeVirtCI_software_e1000":"e1a5 1000 100e"}}'
+
 echo "## create certificates for webhook"
 cat <<EOF | kubectl apply -f -
 ---
@@ -603,6 +625,11 @@ trap cluster_info ERR
 
 echo "## wait for sriov operator to be ready"
 hack/deploy-wait.sh
+
+# Reload the supported NIC IDs cached at startup.
+kubectl -n "$NAMESPACE" rollout restart daemonset/sriov-network-config-daemon daemonset/operator-webhook
+kubectl -n "$NAMESPACE" rollout status daemonset/sriov-network-config-daemon --timeout=400s
+kubectl -n "$NAMESPACE" rollout status daemonset/operator-webhook --timeout=400s
 
 if [ -z $SKIP_TEST ]; then
   echo "## run sriov e2e conformance tests"

@@ -325,6 +325,19 @@ func (n *EnabledNodes) FindOneSriovNodeAndDevice() (string, *sriovv1.InterfaceEx
 	return "", nil, fmt.Errorf("can't find any SR-IOV devices in cluster's nodes: %w", errors.Join(errs...))
 }
 
+// FindOneSoftwareVfioSriovDevice selects the VFIO-only software PF independently
+// of the netdevice filter. Mixed netdevice/VFIO tests must use a native PF.
+func (n *EnabledNodes) FindOneSoftwareVfioSriovDevice() (string, sriovv1.InterfaceExt) {
+	for _, node := range n.Nodes {
+		for _, nic := range n.States[node].Status.Interfaces {
+			if nic.Driver == "kubevirtci-e1000-pf" && nic.Vendor == "e1a5" && nic.DeviceID == "1000" && nic.TotalVfs > 0 {
+				return node, nic
+			}
+		}
+	}
+	return "", sriovv1.InterfaceExt{}
+}
+
 // FindOneVfioSriovDevice retrieves a node with a valid sriov device for vfio
 func (n *EnabledNodes) FindOneVfioSriovDevice() (string, sriovv1.InterfaceExt) {
 	for _, node := range n.Nodes {
