@@ -253,33 +253,25 @@ static u64 ring_addr(struct tn_vf *vf, u32 base, u32 head)
 	return ((u64)REG(vf, base + 4) << 32 | REG(vf, base)) + head * DESC_SIZE;
 }
 
-/* Caller holds tn_lock. Incoming frames here have no administrative tag. */
-void tn_switch(struct sk_buff *skb, int source, u16 vlan)
+/* Raw, untagged frame from the shared host/VFIO datapath. */
+void tn_vfio_receive(struct sk_buff *skb, int dest)
 {
-	unsigned int i;
+	struct tn_vf *peer = tn_vfs[dest];
+	u8 mac[ETH_ALEN];
 
 	lockdep_assert_held(&tn_lock);
-	for (i = 0; i < tn_num_vfs; i++) {
-		struct tn_vf *peer = tn_vfs[i];
-		struct sk_buff *copy;
-		u8 mac[ETH_ALEN];
-
-		if (!peer || i == source || !dma_enabled(peer) ||
-		    tn_policy[i].vlan != vlan || !(REG(peer, RCTL) & BIT(1)) ||
-		    skb_queue_len(&peer->rxq) >= 256)
-			continue;
-		put_unaligned_le32(REG(peer, RAL), mac);
-		put_unaligned_le16(REG(peer, RAH), mac + 4);
-		if (!is_multicast_ether_addr(skb->data) &&
-		    !(REG(peer, RCTL) & BIT(3)) &&
-		    !ether_addr_equal(skb->data, mac))
-			continue;
-		copy = skb_copy(skb, GFP_KERNEL);
-		if (!copy)
-			continue;
-		skb_queue_tail(&peer->rxq, copy);
-		schedule_work(&peer->work);
-	}
+	if (!peer || !dma_enabled(peer) || !(REG(peer, RCTL) & BIT(1)) ||
+	    skb_queue_len(&peer->rxq) >= 256)
+		goto drop;
+	put_unaligned_le32(REG(peer, RAL), mac);
+	put_unaligned_le16(REG(peer, RAH), mac + 4);
+	if (!is_multicast_ether_addr(skb->data) &&
+	    !(REG(peer, RCTL) & BIT(3)) && !ether_addr_equal(skb->data, mac))
+		goto drop;
+	skb_queue_tail(&peer->rxq, skb);
+	schedule_work(&peer->work);
+	return;
+ drop:
 	kfree_skb(skb);
 }
 

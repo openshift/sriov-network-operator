@@ -36,12 +36,16 @@ export MULTUS_NAMESPACE="kube-system"
 
 
 check_requirements() {
-  for cmd in kcli podman make go timeout tar; do
+  for cmd in kcli podman make go timeout tar sudo; do
     if ! command -v "$cmd" &> /dev/null; then
       echo "$cmd is not available"
       exit 1
     fi
   done
+  if ! sudo -n true; then
+    echo 'Passwordless sudo is required for the host registry configuration' >&2
+    return 1
+  fi
   return 0
 }
 

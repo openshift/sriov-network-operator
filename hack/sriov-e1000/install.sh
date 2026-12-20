@@ -5,6 +5,8 @@ set -euo pipefail
 
 source_dir=$(dirname "$(realpath "$0")")
 vfs_count=${VFS_COUNT:-7}
+uplink=${UPLINK:-}
+[[ -z $uplink || $uplink =~ ^[a-zA-Z0-9_.:-]{1,15}$ ]]
 [[ $(id -u) == 0 && $(uname -m) == x86_64 && $vfs_count =~ ^[1-7]$ ]]
 if [[ -e /sys/module/kubevirtci_e1000 ]]; then
     echo 'Software SR-IOV is already loaded; use a fresh node to install a new build' >&2
@@ -57,11 +59,22 @@ Before=kubelet.service
 Type=oneshot
 RemainAfterExit=yes
 Environment=VFS_COUNT=$vfs_count
+Environment=UPLINK=$uplink
 ExecStart=/usr/local/libexec/kubevirtci-e1000-setup
 
 [Install]
 WantedBy=multi-user.target
 EOF
+mkdir -p /etc/NetworkManager/conf.d
+cat > /etc/NetworkManager/conf.d/90-kubevirtci-e1000.conf <<'EOF'
+[keyfile]
+unmanaged-devices=interface-name:sriov0;interface-name:sriovwire0;interface-name:sriovwirebr;interface-name:sriovext0;driver:kubevirtci-e1000-vf
+EOF
 systemctl daemon-reload
+# The Kubernetes switchdev tests use the host's real OVS daemon and TC path.
+if ! command -v ovs-vsctl >/dev/null; then
+    dnf -y install openvswitch iproute-tc
+fi
+systemctl enable --now openvswitch.service
 systemctl enable --now kubevirtci-e1000.service
 [[ $(cat /sys/class/net/sriov0/device/sriov_numvfs) == "$vfs_count" ]]

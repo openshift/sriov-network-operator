@@ -128,11 +128,19 @@ static int configure_sriov(struct pci_dev *pdev, int count)
 	if (pci_vfs_assigned(pdev))
 		return -EBUSY;
 	if (!count) {
+		tn_eswitch_resize(0);
 		pci_disable_sriov(pdev);
 		return 0;
 	}
 	err = pci_enable_sriov(pdev, count);
-	return err ? err : count;
+	if (err)
+		return err;
+	err = tn_eswitch_resize(count);
+	if (err) {
+		pci_disable_sriov(pdev);
+		return err;
+	}
+	return count;
 }
 
 static const struct pci_device_id pf_ids[] = {
@@ -162,9 +170,14 @@ static int __init tn_init(void)
 	err = tn_pf_register();
 	if (err)
 		return err;
-	err = tn_vfio_register();
+	/* Native netdevices must be the default binding; driver_override selects
+	 * the emulated vfio-pci endpoint only when a policy requests VFIO. */
+	err = tn_netdev_register();
 	if (err)
 		goto err_pf;
+	err = tn_vfio_register();
+	if (err)
+		goto err_netdev;
 	err = pci_register_driver(&pf_driver);
 	if (err)
 		goto err_vfio;
@@ -201,6 +214,8 @@ err_driver:
 	pci_unregister_driver(&pf_driver);
 err_vfio:
 	tn_vfio_unregister();
+err_netdev:
+	tn_netdev_unregister();
 err_pf:
 	tn_pf_unregister();
 	return err;
@@ -214,6 +229,7 @@ static void __exit tn_exit(void)
 	pci_unlock_rescan_remove();
 	pci_unregister_driver(&pf_driver);
 	tn_vfio_unregister();
+	tn_netdev_unregister();
 	tn_pf_unregister();
 }
 

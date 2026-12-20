@@ -21,8 +21,31 @@ elif [[ $current != "$vfs_count" ]]; then
 fi
 for ((index = 0; index < vfs_count; index++)); do
     vf=$(readlink -f "$pf/virtfn$index")
-    [[ $(basename "$(readlink -f "$vf/driver")") == vfio-pci ]]
-    [[ -d $vf/vfio-dev && -e $vf/iommu_group ]]
+    [[ $(basename "$(readlink -f "$vf/driver")") == kubevirtci-e1000-vf ]]
+    [[ -d $vf/net ]]
 done
 ip link set sriov0 up
-echo "Software SR-IOV ready: $vfs_count e1000-compatible VFs"
+ip link set sriovwire0 up
+if [[ -n ${UPLINK:-} ]]; then
+    [[ $UPLINK =~ ^[a-zA-Z0-9_.:-]{1,15}$ && $UPLINK != sriov*wire* && $UPLINK != sriov0 ]]
+    [[ -d /sys/class/net/$UPLINK ]]
+    # Never attach a configured or default-route interface to the test wire.
+    [[ -z $(ip -o addr show dev "$UPLINK" scope global) ]]
+    [[ -z $(ip -4 route show default dev "$UPLINK") ]]
+    [[ -z $(ip -6 route show default dev "$UPLINK") ]]
+    if [[ ! -e /sys/class/net/sriovwirebr ]]; then
+        ip link add name sriovwirebr type bridge
+    fi
+    [[ -d /sys/class/net/sriovwirebr/bridge ]]
+    for port in sriovwire0 "$UPLINK"; do
+        if [[ -e /sys/class/net/$port/master ]]; then
+            [[ $(basename "$(readlink -f "/sys/class/net/$port/master")") == sriovwirebr ]]
+        else
+            ip link set "$port" master sriovwirebr
+        fi
+        ip link set "$port" mtu 9000 up
+    done
+    ip link set sriovwirebr type bridge mcast_snooping 0
+    ip link set sriovwirebr up
+fi
+echo "Software SR-IOV ready: $vfs_count native VFs, optional VFIO and switchdev"
