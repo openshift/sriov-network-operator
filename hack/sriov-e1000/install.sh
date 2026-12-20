@@ -67,9 +67,14 @@ WantedBy=multi-user.target
 EOF
 mkdir -p /etc/NetworkManager/conf.d
 cat > /etc/NetworkManager/conf.d/90-kubevirtci-e1000.conf <<'EOF'
-[keyfile]
-unmanaged-devices=interface-name:sriov0;interface-name:sriovwire0;interface-name:sriovwirebr;interface-name:sriovext0;driver:kubevirtci-e1000-vf
+[device-kubevirtci-e1000]
+match-device=driver:kubevirtci-e1000-pf,driver:kubevirtci-e1000-vf,interface-name:sriovwire0,interface-name:sriovwirebr,interface-name:sriovext0
+managed=0
 EOF
+# Load the policy before PCI probing creates the PF, VFs and representors.
+if systemctl is-active --quiet NetworkManager.service; then
+    nmcli general reload conf
+fi
 systemctl daemon-reload
 # The Kubernetes switchdev tests use the host's real OVS daemon and TC path.
 if ! command -v ovs-vsctl >/dev/null; then
