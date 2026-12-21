@@ -3,27 +3,30 @@
 # Verify a freshly rebooted, unused worker before handing it to conformance.
 set -Eeuo pipefail
 mac=$1
-pf=facb:00:00.0
-p=/sys/bus/pci/devices/$pf
 systemctl is-active software-sriov.service
 loaded=$(systemctl show software-sriov.service -p ExecMainExitTimestampMonotonic --value)
 ovs=$(systemctl show ovs-vswitchd.service -p ExecMainStartTimestampMonotonic --value)
 kubelet=$(systemctl show kubelet.service -p ExecMainStartTimestampMonotonic --value)
 ((loaded > 0 && ovs > loaded && kubelet > loaded))
+# Verify every PF independently, restoring zero VFs and legacy mode each time.
+verify_pf() (
+index=$1 node=$2 wire_mac=$3 bridge=$4
+printf -v pf 'facb:00:%02x.0' "$index"
+p=/sys/bus/pci/devices/$pf
 [[ $(cat "$p/vendor") == 0xe1a5 && $(cat "$p/device") == 0x1000 ]]
-[[ $(cat "$p/numa_node") == 1 && $(cat "$p/sriov_numvfs") == 0 ]]
+[[ $(cat "$p/numa_node") == "$node" && $(cat "$p/sriov_numvfs") == 0 ]]
 [[ $(basename "$(readlink -f "$p/driver")") == kubevirtci-e1000-pf ]]
 names=()
 for path in /sys/class/net/*; do
     # A Linux bridge can inherit the wire's MAC. Select the attested virtio
     # device, never the bridge or another virtual netdev with the same address.
-    if [[ $(cat "$path/address") == "$mac" && -e $path/device/driver &&
+    if [[ $(cat "$path/address") == "$wire_mac" && -e $path/device/driver &&
           $(basename "$(readlink -f "$path/device/driver")") == virtio_net ]]; then
         names+=("${path##*/}")
     fi
 done
 [[ ${#names[@]} == 1 ]]
-[[ $(basename "$(readlink -f "/sys/class/net/${names[0]}/master")") == sriovwirebr ]]
+[[ $(basename "$(readlink -f "/sys/class/net/${names[0]}/master")") == "$bridge" ]]
 [[ ! -e /run/netns/software-sriov-vf0 && ! -e /run/netns/software-sriov-vf1 ]]
 ! ovs-vsctl br-exists software-sriov-test
 cleanup() {
@@ -47,7 +50,7 @@ ip link set "$r1" up
 for i in 0 1; do
     vf=$(readlink -f "$p/virtfn$i")
     [[ $(basename "$(readlink -f "$vf/driver")") == kubevirtci-e1000-vf ]]
-    [[ $(cat "$vf/numa_node") == 1 ]]
+    [[ $(cat "$vf/numa_node") == "$node" ]]
     v=$(find "$vf/net" -mindepth 1 -maxdepth 1 -printf '%f\n')
     ip netns add "software-sriov-vf$i"
     ip link set "$v" netns "software-sriov-vf$i"
@@ -60,4 +63,8 @@ ip netns exec software-sriov-vf1 ping -c 3 -W 2 198.18.0.1
 cleanup
 trap - EXIT
 [[ $(cat "$p/sriov_numvfs") == 0 && $(cat "$p/sriov_drivers_autoprobe") == 1 ]]
-echo "PASS: $(hostname) software SR-IOV, NUMA 1, two PCI VFs, representors, OVS, bidirectional ping"
+echo "PASS: $(hostname) $pf, NUMA $node, two PCI VFs, representors, OVS, bidirectional ping"
+)
+verify_pf 0 0 "$mac" sriovwirebr
+verify_pf 1 1 "${mac%??}03" sriovwirebr1
+verify_pf 2 1 "${mac%??}04" sriovwirebr2

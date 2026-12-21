@@ -29,7 +29,15 @@ ip link set "$wire" nomaster
 ip link del foreign-bridge
 [[ ! -e $pf ]]
 bash "$loader" "$mac" "$kernel"
-[[ $(cat "$pf/numa_node") == 1 && $(cat "$pf/sriov_numvfs") == 0 ]]
+[[ $(cat "$pf/numa_node") == 0 && $(cat "$pf/sriov_numvfs") == 0 ]]
+for index in 0 1 2; do
+    printf -v other_pf '/sys/bus/pci/devices/facb:00:%02x.0' "$index"
+    expected_node=1
+    ((index != 0)) || expected_node=0
+    [[ $(cat "$other_pf/numa_node") == "$expected_node" ]]
+    [[ $(cat "$other_pf/sriov_numvfs") == 0 ]]
+    [[ $(readlink -f "/sys/class/net/sriov$index/device") == "$(readlink -f "$other_pf")" ]]
+done
 for port in "$wire" sriovwire0; do
     [[ $(basename "$(readlink -f "/sys/class/net/$port/master")") == sriovwirebr ]]
 done
@@ -38,7 +46,7 @@ ip link set sriovwirebr address "$mac"
 echo 2 > "$pf/sriov_numvfs"
 for i in 0 1; do
     vf=$(readlink -f "$pf/virtfn$i")
-    [[ $(cat "$vf/numa_node") == 1 ]]
+    [[ $(cat "$vf/numa_node") == 0 ]]
     [[ $(basename "$(readlink -f "$vf/driver")") == kubevirtci-e1000-vf ]]
 done
 ip link set sriov0 vf 0 vlan 12
@@ -57,8 +65,19 @@ if bash "$loader" --check "$mac" "$kernel"; then exit 1; fi
 ip link set sriov0 vf 0 vlan 0
 echo 0 > "$pf/sriov_numvfs"
 bash "$loader" --check "$mac" "$kernel"
+# A live allocation on the last PF must also prevent a rebuild.
+echo 1 > /sys/bus/pci/devices/facb:00:02.0/sriov_numvfs
+if bash "$loader" --check "$mac" "$kernel"; then exit 1; fi
+bash "$loader" "$mac" "$kernel"
+[[ $(cat /sys/bus/pci/devices/facb:00:02.0/sriov_numvfs) == 1 ]]
+echo 0 > /sys/bus/pci/devices/facb:00:02.0/sriov_numvfs
 # Leave the freshly loaded module for the common native/VFIO/switchdev suite.
-ip link set "$wire" nomaster
-ip link set sriovwire0 nomaster
-ip link del sriovwirebr
+for index in 0 1 2; do
+    bridge=sriovwirebr
+    ((index == 0)) || bridge+=$index
+    for path in "/sys/class/net/$bridge/brif/"*; do
+        ip link set "${path##*/}" nomaster
+    done
+    ip link del "$bridge"
+done
 echo OCP_LOADER_SMOKE_PASS

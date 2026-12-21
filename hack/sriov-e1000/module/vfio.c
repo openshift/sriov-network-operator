@@ -12,8 +12,6 @@
 #include <linux/uaccess.h>
 #include "testnic.h"
 
-struct tn_vf *tn_vfs[TN_MAX_VFS];
-
 void tn_irq(struct tn_vf *vf)
 {
 	lockdep_assert_held(&tn_lock);
@@ -40,6 +38,7 @@ static int init_vf(struct vfio_device *vdev)
 	struct tn_vf *vf = container_of(vdev, struct tn_vf, vdev);
 	struct pci_dev *pdev = to_pci_dev(vdev->dev);
 
+	vf->tn = tn_from_pci(pdev);
 	vf->index = pci_iov_vf_id(pdev);
 	if (vf->index >= tn_num_vfs)
 		return -EINVAL;
@@ -375,11 +374,12 @@ static const struct vfio_device_ops vf_ops = {
 
 static int probe_vf(struct pci_dev *pdev, const struct pci_device_id *id)
 {
+	struct tn_device *tn = tn_from_pci(pdev);
 	struct tn_vf *vf;
 	struct iommu_group *group;
 	int err;
 
-	if (pci_domain_nr(pdev->bus) != TN_DOMAIN || !pdev->is_virtfn)
+	if (!tn || !pdev->is_virtfn)
 		return -ENODEV;
 	set_dev_node(&pdev->dev, dev_to_node(&pdev->physfn->dev));
 	vf = vfio_alloc_device(tn_vf, vdev, &pdev->dev, &vf_ops);
@@ -405,7 +405,7 @@ static int probe_vf(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (err)
 		goto err_unregister;
 	mutex_lock(&tn_lock);
-	tn_vfs[vf->index] = vf;
+	tn->vfs[vf->index] = vf;
 	mutex_unlock(&tn_lock);
 	pci_set_drvdata(pdev, vf);
 	return 0;
@@ -417,11 +417,12 @@ err_unregister:
 
 static void remove_vf(struct pci_dev *pdev)
 {
+	struct tn_device *tn = tn_from_pci(pdev);
 	struct tn_vf *vf = pci_get_drvdata(pdev);
 
 	vfio_unregister_group_dev(&vf->vdev);
 	mutex_lock(&tn_lock);
-	tn_vfs[vf->index] = NULL;
+	tn->vfs[vf->index] = NULL;
 	mutex_unlock(&tn_lock);
 	cancel_work_sync(&vf->work);
 	skb_queue_purge(&vf->rxq);

@@ -16,7 +16,15 @@ static int tn_node;
 module_param_named(numa_node, tn_node, int, 0444);
 MODULE_PARM_DESC(numa_node, "Online NUMA node for the synthetic PCI devices");
 
-static u8 config[TN_MAX_VFS + 1][PCI_CFG_SPACE_EXP_SIZE];
+/* Unspecified pf_nodes retains the original single-PF numa_node interface. */
+static int pf_nodes[TN_MAX_PFS];
+static unsigned int pf_count;
+module_param_array(pf_nodes, int, &pf_count, 0444);
+MODULE_PARM_DESC(pf_nodes, "NUMA nodes for up to three independent software PFs");
+struct tn_device tn_devices[TN_MAX_PFS];
+unsigned int tn_num_pfs = 1;
+
+static u8 config[TN_MAX_PFS][TN_MAX_VFS + 1][PCI_CFG_SPACE_EXP_SIZE];
 static struct pci_bus *tn_bus;
 static DEFINE_SPINLOCK(config_lock);
 #ifndef CONFIG_PCI_DOMAINS_GENERIC
@@ -27,12 +35,14 @@ static struct resource busn = {
 	.flags = IORESOURCE_BUS,
 };
 
-static bool present(struct pci_bus *bus, unsigned int fn)
+static bool present(struct pci_bus *bus, unsigned int devfn)
 {
-	return bus->number == 0 && fn <= tn_num_vfs &&
-		(!fn || ((get_unaligned_le16(config[0] + 0x108) &
+	unsigned int pf = PCI_SLOT(devfn), fn = PCI_FUNC(devfn);
+
+	return bus->number == 0 && pf < tn_num_pfs && fn <= tn_num_vfs &&
+		(!fn || ((get_unaligned_le16(config[pf][0] + 0x108) &
 			  PCI_SRIOV_CTRL_VFE) &&
-			 fn <= get_unaligned_le16(config[0] + 0x110)));
+			 fn <= get_unaligned_le16(config[pf][0] + 0x110)));
 }
 
 static int config_read(struct pci_bus *bus, unsigned int fn, int off,
@@ -46,11 +56,11 @@ static int config_read(struct pci_bus *bus, unsigned int fn, int off,
 		return PCIBIOS_BAD_REGISTER_NUMBER;
 	spin_lock_irqsave(&config_lock, flags);
 	if (present(bus, fn)) {
-		*value = config[fn][off];
+		*value = config[PCI_SLOT(fn)][PCI_FUNC(fn)][off];
 		if (size == 2)
-			*value = get_unaligned_le16(config[fn] + off);
+			*value = get_unaligned_le16(config[PCI_SLOT(fn)][PCI_FUNC(fn)] + off);
 		if (size == 4)
-			*value = get_unaligned_le32(config[fn] + off);
+			*value = get_unaligned_le32(config[PCI_SLOT(fn)][PCI_FUNC(fn)] + off);
 	}
 	spin_unlock_irqrestore(&config_lock, flags);
 	return PCIBIOS_SUCCESSFUL;
@@ -68,12 +78,12 @@ static int config_write(struct pci_bus *bus, unsigned int fn, int off,
 	spin_lock_irqsave(&config_lock, flags);
 	if (!present(bus, fn))
 		goto out;
-	c = config[fn];
+	c = config[PCI_SLOT(fn)][PCI_FUNC(fn)];
 	/* Host BARs are absent: register emulation is through VFIO, not ioremap. */
 	if ((off == PCI_COMMAND || off == 0x64 ||
-	     (!fn && (off == 0x108 || off == 0x110))) && size == 2)
+	     (!PCI_FUNC(fn) && (off == 0x108 || off == 0x110))) && size == 2)
 		put_unaligned_le16(value, c + off);
-	if (!fn && off == 0x120 && size == 4)
+	if (!PCI_FUNC(fn) && off == 0x120 && size == 4)
 		put_unaligned_le32(value, c + off);
 out:
 	spin_unlock_irqrestore(&config_lock, flags);
@@ -84,9 +94,9 @@ static struct pci_ops config_ops = {
 	.read = config_read, .write = config_write,
 };
 
-static void init_config(unsigned int fn)
+static void init_config(unsigned int pf, unsigned int fn)
 {
-	u8 *c = config[fn];
+	u8 *c = config[pf][fn];
 
 	put_unaligned_le16(TN_VENDOR, c + PCI_VENDOR_ID);
 	put_unaligned_le16(fn ? TN_VF_ID : TN_PF_ID, c + PCI_DEVICE_ID);
@@ -115,27 +125,30 @@ static void init_config(unsigned int fn)
 
 static int pf_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
-	if (pci_domain_nr(pdev->bus) != TN_DOMAIN)
+	struct tn_device *tn = tn_from_pci(pdev);
+
+	if (!tn)
 		return -ENODEV;
-	set_dev_node(&pdev->dev, tn_node);
-	return tn_pf_attach(pdev);
+	set_dev_node(&pdev->dev, tn->node);
+	return tn_pf_attach(tn, pdev);
 }
 
 static int configure_sriov(struct pci_dev *pdev, int count)
 {
+	struct tn_device *tn = tn_from_pci(pdev);
 	int err;
 
 	if (pci_vfs_assigned(pdev))
 		return -EBUSY;
 	if (!count) {
-		tn_eswitch_resize(0);
+		tn_eswitch_resize(tn, 0);
 		pci_disable_sriov(pdev);
 		return 0;
 	}
 	err = pci_enable_sriov(pdev, count);
 	if (err)
 		return err;
-	err = tn_eswitch_resize(count);
+	err = tn_eswitch_resize(tn, count);
 	if (err) {
 		pci_disable_sriov(pdev);
 		return err;
@@ -156,20 +169,27 @@ static int __init tn_init(void)
 {
 	struct pci_host_bridge *bridge;
 	struct pci_dev *existing;
-	unsigned int i;
+	unsigned int i, pf;
 	int err;
 
-	if (!tn_num_vfs || tn_num_vfs > TN_MAX_VFS ||
-	    tn_node < 0 || tn_node >= MAX_NUMNODES || !node_online(tn_node))
+	if (!tn_num_vfs || tn_num_vfs > TN_MAX_VFS)
 		return -EINVAL;
-	existing = pci_get_domain_bus_and_slot(TN_DOMAIN, 0, 0);
-	if (existing) {
-		pci_dev_put(existing);
-		return -EBUSY;
+	tn_num_pfs = pf_count ? pf_count : 1;
+	for (pf = 0; pf < tn_num_pfs; pf++) {
+		struct tn_device *tn = &tn_devices[pf];
+
+		tn->index = pf;
+		tn->node = pf_count ? pf_nodes[pf] : tn_node;
+		if (tn->node < 0 || tn->node >= MAX_NUMNODES || !node_online(tn->node))
+			return -EINVAL;
+		existing = pci_get_domain_bus_and_slot(TN_DOMAIN, 0, PCI_DEVFN(pf, 0));
+		if (existing) {
+			pci_dev_put(existing);
+			return -EBUSY;
+		}
 	}
-	err = tn_pf_register();
-	if (err)
-		return err;
+	for (pf = 0; pf < tn_num_pfs; pf++)
+		tn_pf_register(&tn_devices[pf]);
 	/* Native netdevices must be the default binding; driver_override selects
 	 * the emulated vfio-pci endpoint only when a policy requests VFIO. */
 	err = tn_netdev_register();
@@ -186,18 +206,19 @@ static int __init tn_init(void)
 		err = -ENOMEM;
 		goto err_driver;
 	}
-	for (i = 0; i <= tn_num_vfs; i++)
-		init_config(i);
+	for (pf = 0; pf < tn_num_pfs; pf++)
+		for (i = 0; i <= tn_num_vfs; i++)
+			init_config(pf, i);
 	bridge->ops = &config_ops;
 	bridge->busnr = 0;
 #ifndef CONFIG_PCI_DOMAINS_GENERIC
 	sysdata.domain = TN_DOMAIN;
-	sysdata.node = tn_node;
+	sysdata.node = tn_devices[0].node;
 	bridge->sysdata = &sysdata;
 #else
 	bridge->domain_nr = TN_DOMAIN;
 #endif
-	set_dev_node(&bridge->dev, tn_node);
+	set_dev_node(&bridge->dev, tn_devices[0].node);
 	pci_add_resource(&bridge->windows, &busn);
 	err = pci_host_probe(bridge);
 	if (err) {
@@ -205,7 +226,10 @@ static int __init tn_init(void)
 		goto err_driver;
 	}
 	tn_bus = bridge->bus;
-	if (tn_pf)
+	for (pf = 0; pf < tn_num_pfs; pf++)
+		if (!tn_devices[pf].pf)
+			break;
+	if (pf == tn_num_pfs)
 		return 0;
 	err = -ENODEV;
 	pci_stop_root_bus(tn_bus);
@@ -217,12 +241,15 @@ err_vfio:
 err_netdev:
 	tn_netdev_unregister();
 err_pf:
-	tn_pf_unregister();
+	for (pf = 0; pf < tn_num_pfs; pf++)
+		tn_pf_unregister(&tn_devices[pf]);
 	return err;
 }
 
 static void __exit tn_exit(void)
 {
+	unsigned int pf;
+
 	pci_lock_rescan_remove();
 	pci_stop_root_bus(tn_bus);
 	pci_remove_root_bus(tn_bus);
@@ -230,7 +257,8 @@ static void __exit tn_exit(void)
 	pci_unregister_driver(&pf_driver);
 	tn_vfio_unregister();
 	tn_netdev_unregister();
-	tn_pf_unregister();
+	for (pf = 0; pf < tn_num_pfs; pf++)
+		tn_pf_unregister(&tn_devices[pf]);
 }
 
 module_init(tn_init);

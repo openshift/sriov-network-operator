@@ -51,8 +51,9 @@ exec podman run --rm --pull=never --privileged --network=host --pid=host \\
     add_file("/etc/software-sriov/pull-auth.json", (work / "pull-auth.json").read_text(), 0o600)
     matches = ",".join([
         "driver:kubevirtci-e1000-pf", "driver:kubevirtci-e1000-vf",
-        "interface-name:sriovwire0", "interface-name:sriovwirebr",
-        *[f"mac:{row[1]}" for row in rows],
+        *[f"interface-name:sriovwire{i}" for i in range(3)],
+        "interface-name:sriovwirebr", "interface-name:sriovwirebr1", "interface-name:sriovwirebr2",
+        *[f"mac:{row[1][:-2]}{suffix}" for row in rows for suffix in ("02", "03", "04")],
     ])
     add_file("/etc/NetworkManager/conf.d/90-software-sriov.conf",
              f"[device-software-sriov]\nmatch-device={matches}\nmanaged=0\n")

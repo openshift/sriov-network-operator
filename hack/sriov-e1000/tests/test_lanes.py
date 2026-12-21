@@ -39,14 +39,20 @@ class LaneTopologyTests(unittest.TestCase):
                 macs = set()
                 for rule in plan["vmrules"]:
                     worker = next(iter(rule.values()))
-                    management, wire = worker["nets"]
-                    self.assertEqual([management["type"], wire["type"]], ["virtio", "virtio"])
-                    self.assertEqual([management["numa"], wire["numa"]], [0, 1])
+                    management, *wires = worker["nets"]
+                    ocp = "ocp" in filename
+                    expected_nodes = [0, 1, 1] if ocp else [1]
+                    self.assertEqual(management["type"], "virtio")
+                    self.assertEqual(management["numa"], 0)
                     self.assertEqual(management["name"], plan["network"])
-                    self.assertEqual(wire["name"], "lane-test")
-                    self.assertTrue(wire["noconf"])
+                    self.assertEqual([wire["numa"] for wire in wires], expected_nodes)
+                    for index, wire in enumerate(wires):
+                        self.assertEqual(wire["type"], "virtio")
+                        self.assertEqual(wire["name"], "lane-test")
+                        self.assertTrue(wire["noconf"])
+                        self.assertTrue(wire["mac"].endswith(f":{index + 2:02x}"))
+                        macs.add(wire["mac"])
                     self.assertFalse(any(nic.get("vfio") for nic in worker["nets"]))
-                    macs.add(wire["mac"])
                     memory = 4096 if "ocp" in filename else 2048
                     self.assertEqual(worker["numa"], [
                         {"id": 0, "vcpus": "0,2,4", "memory": memory},
@@ -55,9 +61,10 @@ class LaneTopologyTests(unittest.TestCase):
                     cpus = [int(cpu) for node in worker["numa"] for cpu in node["vcpus"].split(",")]
                     self.assertEqual(sorted(cpus), list(range(worker["numcpus"])))
                     self.assertEqual(sum(node["memory"] for node in worker["numa"]), plan["worker_memory"])
-                self.assertEqual(len(macs), 3)
+                self.assertEqual(len(macs), 9 if "ocp" in filename else 3)
                 self.assertIn('export CLUSTER_HAS_SOFTWARE_SRIOV=true', source)
-                self.assertIn('export SRIOV_NODE_AND_DEVICE_NAME_FILTER="^.*:sriov0$"', source)
+                expected_filter = "sriov[02]" if "ocp" in filename else "sriov0"
+                self.assertIn(f'export SRIOV_NODE_AND_DEVICE_NAME_FILTER="^.*:{expected_filter}$"', source)
                 self.assertNotRegex(source, r"\bigb(?:vf)?\b|mock_smartnic|switchdev-mock-driver")
 
 
@@ -93,7 +100,10 @@ class MachineConfigTests(unittest.TestCase):
         self.assertIn("blacklist vfio_pci", files["/etc/modprobe.d/software-sriov.conf"])
         nm = files["/etc/NetworkManager/conf.d/90-software-sriov.conf"]
         self.assertIn("driver:kubevirtci-e1000-vf", nm)
-        self.assertIn("mac:52:54:00:fb:01:02", nm)
+        for suffix in ("02", "03", "04"):
+            self.assertIn(f"mac:52:54:00:fb:01:{suffix}", nm)
+        for name in ("sriovwire0", "sriovwire1", "sriovwire2", "sriovwirebr1", "sriovwirebr2"):
+            self.assertIn(f"interface-name:{name}", nm)
         units = {unit["name"]: unit for unit in ignition["systemd"]["units"]}
         self.assertIn("Before=ovs-vswitchd.service kubelet.service", units["software-sriov.service"]["contents"])
         self.assertIn("Requires=software-sriov.service", units["kubelet.service"]["dropins"][0]["contents"])

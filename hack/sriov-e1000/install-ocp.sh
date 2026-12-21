@@ -46,11 +46,13 @@ import sys, xml.etree.ElementTree as E
 path, network, mac = sys.argv[1:]
 x = E.parse(path).getroot()
 assert not x.findall('./devices/hostdev') and not x.findall('./devices/interface[@type="hostdev"]'), 'PCI passthrough is unsupported'
-nics = [n for n in x.findall('./devices/interface') if n.find('mac').get('address') == mac]
-assert len(nics) == 1, 'Wire MAC must identify exactly one NIC'
-n = nics[0]
-assert n.find('model').get('type') == 'virtio', 'The test wire must use virtio'
-assert n.find('source').get('network') == network, 'The wire must use the dedicated test network'
+for suffix in ('02', '03', '04'):
+    wire_mac = mac[:-2] + suffix
+    nics = [n for n in x.findall('./devices/interface') if n.find('mac').get('address') == wire_mac]
+    assert len(nics) == 1, 'Wire MAC must identify exactly one NIC'
+    n = nics[0]
+    assert n.find('model').get('type') == 'virtio', 'The test wire must use virtio'
+    assert n.find('source').get('network') == network, 'The wire must use the dedicated test network'
 print('Attested test wire:', x.findtext('name'), mac)
 PY
 done < "$work/targets.tsv"

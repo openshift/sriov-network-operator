@@ -48,12 +48,12 @@
 
 static bool link_up(struct tn_vf *vf)
 {
-	return tn_policy[vf->index].link_state != IFLA_VF_LINK_STATE_DISABLE;
+	return vf->tn->policy[vf->index].link_state != IFLA_VF_LINK_STATE_DISABLE;
 }
 
 static void init_eeprom(struct tn_vf *vf)
 {
-	u8 *mac = tn_policy[vf->index].mac;
+	u8 *mac = vf->tn->policy[vf->index].mac;
 	u16 sum = 0;
 	unsigned int i;
 
@@ -74,7 +74,7 @@ static void init_eeprom(struct tn_vf *vf)
 
 void tn_reset(struct tn_vf *vf)
 {
-	u8 *mac = tn_policy[vf->index].mac;
+	u8 *mac = vf->tn->policy[vf->index].mac;
 
 	lockdep_assert_held(&tn_lock);
 	memset(vf->regs, 0, sizeof(vf->regs));
@@ -254,9 +254,9 @@ static u64 ring_addr(struct tn_vf *vf, u32 base, u32 head)
 }
 
 /* Raw, untagged frame from the shared host/VFIO datapath. */
-void tn_vfio_receive(struct sk_buff *skb, int dest)
+void tn_vfio_receive(struct tn_device *tn, struct sk_buff *skb, int dest)
 {
-	struct tn_vf *peer = tn_vfs[dest];
+	struct tn_vf *peer = tn->vfs[dest];
 	u8 mac[ETH_ALEN];
 
 	lockdep_assert_held(&tn_lock);
@@ -292,7 +292,7 @@ static void send_frame(struct tn_vf *vf, u32 lower, u32 upper)
 {
 	struct sk_buff *skb, *segments, *next;
 	u8 *ctx = vf->context;
-	u16 vlan = tn_policy[vf->index].vlan;
+	u16 vlan = vf->tn->policy[vf->index].vlan;
 	bool extended = lower & BIT(29);
 
 	if (vf->tx_len < ETH_HLEN)
@@ -305,7 +305,7 @@ static void send_frame(struct tn_vf *vf, u32 lower, u32 upper)
 	skb_reserve(skb, NET_IP_ALIGN);
 	skb_put_data(skb, vf->tx, vf->tx_len);
 	skb_reset_mac_header(skb);
-	skb->dev = tn_pf;
+	skb->dev = vf->tn->pf;
 	skb->protocol = get_unaligned((__be16 *)(skb->data + 12));
 	/* Administrative VLANs are access ports; guest tag injection is rejected. */
 	if (vlan && (skb->protocol == htons(ETH_P_8021Q) ||
@@ -335,7 +335,7 @@ static void send_frame(struct tn_vf *vf, u32 lower, u32 upper)
 		while (segments) {
 			next = segments->next;
 			skb_mark_not_on_list(segments);
-			tn_switch(segments, vf->index, vlan);
+			tn_switch(vf->tn, segments, vf->index, vlan);
 			segments = next;
 		}
 		return;
@@ -354,7 +354,7 @@ static void send_frame(struct tn_vf *vf, u32 lower, u32 upper)
 			return;
 	}
 	REG(vf, 0x4080)++; /* GPTC */
-	tn_switch(skb, vf->index, vlan);
+	tn_switch(vf->tn, skb, vf->index, vlan);
 	return;
 drop:
 	kfree_skb(skb);

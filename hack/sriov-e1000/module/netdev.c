@@ -5,10 +5,6 @@
 #include <linux/module.h>
 #include "testnic.h"
 
-struct net_device *tn_netvfs[TN_MAX_VFS];
-struct net_device *tn_wire;
-static struct sk_buff_head txq;
-static struct work_struct txwork;
 struct tn_packet { int port; bool representor; };
 
 void tn_inject(struct net_device *dev, struct sk_buff *skb)
@@ -26,30 +22,30 @@ void tn_inject(struct net_device *dev, struct sk_buff *skb)
 	netif_rx(skb);
 }
 
-void tn_deliver(struct sk_buff *skb, int dest)
+void tn_deliver(struct tn_device *tn, struct sk_buff *skb, int dest)
 {
-	struct net_device *dev = tn_netvfs[dest];
+	struct net_device *dev = tn->netvfs[dest];
 
 	lockdep_assert_held(&tn_lock);
-	if (tn_policy[dest].link_state == IFLA_VF_LINK_STATE_DISABLE) {
+	if (tn->policy[dest].link_state == IFLA_VF_LINK_STATE_DISABLE) {
 		kfree_skb(skb);
 		return;
 	}
 	if (dev)
 		tn_inject(dev, skb);
 	else
-		tn_vfio_receive(skb, dest);
+		tn_vfio_receive(tn, skb, dest);
 }
 
-static void legacy_receive(struct sk_buff *skb, int source, u16 vlan)
+static void legacy_receive(struct tn_device *tn, struct sk_buff *skb, int source, u16 vlan)
 {
 	unsigned int i;
 
 	for (i = 0; i < tn_num_vfs; i++) {
-		struct net_device *dev = tn_netvfs[i];
+		struct net_device *dev = tn->netvfs[i];
 		struct sk_buff *copy;
 
-		if (i == source || tn_policy[i].vlan != vlan)
+		if (i == source || tn->policy[i].vlan != vlan)
 			continue;
 		if (dev && !is_multicast_ether_addr(skb->data) &&
 		    !(dev->flags & IFF_PROMISC) &&
@@ -57,36 +53,36 @@ static void legacy_receive(struct sk_buff *skb, int source, u16 vlan)
 			continue;
 		copy = skb_copy(skb, GFP_KERNEL);
 		if (copy)
-			tn_deliver(copy, i);
+			tn_deliver(tn, copy, i);
 	}
 }
 
-void tn_switch(struct sk_buff *skb, int source, u16 vlan)
+void tn_switch(struct tn_device *tn, struct sk_buff *skb, int source, u16 vlan)
 {
 	lockdep_assert_held(&tn_lock);
 	if (skb->len < ETH_HLEN)
 		goto drop;
 	if (source >= 0) {
-		if (tn_policy[source].link_state == IFLA_VF_LINK_STATE_DISABLE ||
-		    (tn_policy[source].spoofchk &&
-		     !ether_addr_equal(skb->data + ETH_ALEN, tn_policy[source].mac)))
+		if (tn->policy[source].link_state == IFLA_VF_LINK_STATE_DISABLE ||
+		    (tn->policy[source].spoofchk &&
+		     !ether_addr_equal(skb->data + ETH_ALEN, tn->policy[source].mac)))
 			goto drop;
 	}
-	if (tn_switchdev) {
+	if (tn->switchdev) {
 		/* TC rules execute here; misses go through OVS on the representor. */
-		if (tn_offload(skb, source))
+		if (tn_offload(tn, skb, source))
 			return;
-		tn_inject(source >= 0 ? tn_reps[source] : tn_pf, skb);
+		tn_inject(source >= 0 ? tn->reps[source] : tn->pf, skb);
 		return;
 	}
-	legacy_receive(skb, source, vlan);
+	legacy_receive(tn, skb, source, vlan);
 	if (source != TN_UPLINK) {
-		u8 qos = source >= 0 ? tn_policy[source].qos : 0;
-		__be16 proto = source >= 0 ? tn_policy[source].vlan_proto : htons(ETH_P_8021Q);
+		u8 qos = source >= 0 ? tn->policy[source].qos : 0;
+		__be16 proto = source >= 0 ? tn->policy[source].vlan_proto : htons(ETH_P_8021Q);
 
 		if ((vlan || qos) && skb_vlan_push(skb, proto, vlan | (qos << VLAN_PRIO_SHIFT)))
 			goto drop;
-		tn_inject(tn_wire, skb);
+		tn_inject(tn->wire, skb);
 		return;
 	}
  drop:
@@ -95,32 +91,33 @@ void tn_switch(struct sk_buff *skb, int source, u16 vlan)
 
 static void process_tx(struct work_struct *work)
 {
+	struct tn_device *tn = container_of(work, struct tn_device, txwork);
 	struct sk_buff *skb;
 
-	while ((skb = skb_dequeue(&txq))) {
+	while ((skb = skb_dequeue(&tn->txq))) {
 		struct tn_packet packet = *(struct tn_packet *)skb->cb;
 		u16 vlan = 0;
 
 		mutex_lock(&tn_lock);
 		if (packet.representor) {
 			if (packet.port >= 0)
-				tn_deliver(skb, packet.port);
+				tn_deliver(tn, skb, packet.port);
 			else
-				tn_inject(tn_wire, skb);
+				tn_inject(tn->wire, skb);
 			goto next;
 		}
 		if (packet.port >= 0) {
-			vlan = tn_policy[packet.port].vlan;
+			vlan = tn->policy[packet.port].vlan;
 			if (vlan && eth_type_vlan(eth_hdr(skb)->h_proto))
 				goto drop;
-		} else if (!tn_switchdev && eth_type_vlan(eth_hdr(skb)->h_proto)) {
+		} else if (!tn->switchdev && eth_type_vlan(eth_hdr(skb)->h_proto)) {
 			if (skb->len < VLAN_ETH_HLEN)
 				goto drop;
 			vlan = ntohs(vlan_eth_hdr(skb)->h_vlan_TCI) & VLAN_VID_MASK;
 			if (skb_vlan_pop(skb))
 				goto drop;
 		}
-		tn_switch(skb, packet.port, vlan);
+		tn_switch(tn, skb, packet.port, vlan);
 		goto next;
  drop:
 		kfree_skb(skb);
@@ -132,10 +129,11 @@ static void process_tx(struct work_struct *work)
 
 netdev_tx_t tn_xmit(struct sk_buff *skb, struct net_device *dev)
 {
+	struct tn_device *tn = tn_from_netdev(dev);
 	struct tn_netdev *priv = netdev_priv(dev);
 	struct tn_packet *packet = (void *)skb->cb;
 
-	if (skb_queue_len(&txq) >= 1024 || skb->len > TN_MAX_FRAME ||
+	if (skb_queue_len(&tn->txq) >= 1024 || skb->len > TN_MAX_FRAME ||
 	    skb_linearize(skb) ||
 	    (skb->ip_summed == CHECKSUM_PARTIAL && skb_checksum_help(skb))) {
 		dev->stats.tx_dropped++;
@@ -144,23 +142,24 @@ netdev_tx_t tn_xmit(struct sk_buff *skb, struct net_device *dev)
 	}
 	skb_reset_mac_header(skb);
 	packet->port = priv->port;
-	packet->representor = dev == tn_pf ||
-		(priv->port >= 0 && dev == READ_ONCE(tn_reps[priv->port]));
-	if (dev == tn_wire)
+	packet->representor = dev == tn->pf ||
+		(priv->port >= 0 && dev == READ_ONCE(tn->reps[priv->port]));
+	if (dev == tn->wire)
 		packet->port = TN_UPLINK;
 	dev->stats.tx_packets++;
 	dev->stats.tx_bytes += skb->len;
-	skb_queue_tail(&txq, skb);
-	schedule_work(&txwork);
+	skb_queue_tail(&tn->txq, skb);
+	schedule_work(&tn->txwork);
 	return NETDEV_TX_OK;
 }
 
 static int open_netdev(struct net_device *dev)
 {
+	struct tn_device *tn = tn_from_netdev(dev);
 	struct tn_netdev *priv = netdev_priv(dev);
 
 	if (priv->port < 0 ||
-	    READ_ONCE(tn_policy[priv->port].link_state) != IFLA_VF_LINK_STATE_DISABLE)
+	    READ_ONCE(tn->policy[priv->port].link_state) != IFLA_VF_LINK_STATE_DISABLE)
 		netif_carrier_on(dev);
 	netif_start_queue(dev);
 	return 0;
@@ -181,17 +180,19 @@ static const struct net_device_ops native_ops = {
 
 static int probe_netvf(struct pci_dev *pdev, const struct pci_device_id *id)
 {
+	struct tn_device *tn = tn_from_pci(pdev);
 	struct net_device *dev;
 	struct tn_netdev *priv;
 	int index = pci_iov_vf_id(pdev), err;
 
-	if (pci_domain_nr(pdev->bus) != TN_DOMAIN || !pdev->is_virtfn ||
+	if (!tn || !pdev->is_virtfn ||
 	    index < 0 || index >= tn_num_vfs)
 		return -ENODEV;
 	dev = alloc_etherdev(sizeof(*priv));
 	if (!dev)
 		return -ENOMEM;
 	priv = netdev_priv(dev);
+	priv->tn = tn;
 	priv->port = index;
 	SET_NETDEV_DEV(dev, &pdev->dev);
 	set_dev_node(&pdev->dev, dev_to_node(&pdev->physfn->dev));
@@ -199,7 +200,7 @@ static int probe_netvf(struct pci_dev *pdev, const struct pci_device_id *id)
 	dev->min_mtu = ETH_MIN_MTU;
 	dev->max_mtu = 9000;
 	mutex_lock(&tn_lock);
-	eth_hw_addr_set(dev, tn_policy[index].mac);
+	eth_hw_addr_set(dev, tn->policy[index].mac);
 	mutex_unlock(&tn_lock);
 	err = register_netdev(dev);
 	if (err) {
@@ -207,7 +208,7 @@ static int probe_netvf(struct pci_dev *pdev, const struct pci_device_id *id)
 		return err;
 	}
 	mutex_lock(&tn_lock);
-	tn_netvfs[index] = dev;
+	tn->netvfs[index] = dev;
 	mutex_unlock(&tn_lock);
 	pci_set_drvdata(pdev, dev);
 	return 0;
@@ -215,14 +216,15 @@ static int probe_netvf(struct pci_dev *pdev, const struct pci_device_id *id)
 
 static void remove_netvf(struct pci_dev *pdev)
 {
+	struct tn_device *tn = tn_from_pci(pdev);
 	struct net_device *dev = pci_get_drvdata(pdev);
 	struct tn_netdev *priv = netdev_priv(dev);
 
 	mutex_lock(&tn_lock);
-	tn_netvfs[priv->port] = NULL;
+	tn->netvfs[priv->port] = NULL;
 	mutex_unlock(&tn_lock);
 	unregister_netdev(dev);
-	tn_datapath_flush();
+	tn_datapath_flush(tn);
 	free_netdev(dev);
 }
 
@@ -238,17 +240,19 @@ static struct pci_driver netvf_driver = {
 int tn_netdev_register(void) { return pci_register_driver(&netvf_driver); }
 void tn_netdev_unregister(void) { pci_unregister_driver(&netvf_driver); }
 
-int tn_wire_register(struct pci_dev *pdev)
+int tn_wire_register(struct tn_device *tn, struct pci_dev *pdev)
 {
 	struct net_device *dev;
 	struct tn_netdev *priv;
 	int err;
 
-	dev = alloc_netdev(sizeof(*priv), "sriovwire0", NET_NAME_USER, ether_setup);
+	dev = alloc_netdev(sizeof(*priv), "sriovwire%d", NET_NAME_USER, ether_setup);
 	if (!dev)
 		return -ENOMEM;
 	priv = netdev_priv(dev);
+	priv->tn = tn;
 	priv->port = TN_WIRE;
+	snprintf(dev->name, IFNAMSIZ, "sriovwire%u", tn->index);
 	tn_pin_netns(dev);
 	/* Do not parent this transport netdev to the PCI PF: discovery must see
 	 * exactly one PF netdev under the PCI device's net/ directory.
@@ -262,31 +266,31 @@ int tn_wire_register(struct pci_dev *pdev)
 		free_netdev(dev);
 		return err;
 	}
-	tn_wire = dev;
+	tn->wire = dev;
 	return 0;
 }
 
-void tn_wire_unregister(void)
+void tn_wire_unregister(struct tn_device *tn)
 {
 	struct net_device *dev;
 
 	mutex_lock(&tn_lock);
-	dev = tn_wire;
-	tn_wire = NULL;
+	dev = tn->wire;
+	tn->wire = NULL;
 	mutex_unlock(&tn_lock);
 	unregister_netdev(dev);
-	tn_datapath_flush();
+	tn_datapath_flush(tn);
 	free_netdev(dev);
 }
 
-void tn_datapath_init(void)
+void tn_datapath_init(struct tn_device *tn)
 {
-	skb_queue_head_init(&txq);
-	INIT_WORK(&txwork, process_tx);
+	skb_queue_head_init(&tn->txq);
+	INIT_WORK(&tn->txwork, process_tx);
 }
-void tn_datapath_flush(void) { flush_work(&txwork); }
-void tn_datapath_cleanup(void)
+void tn_datapath_flush(struct tn_device *tn) { flush_work(&tn->txwork); }
+void tn_datapath_cleanup(struct tn_device *tn)
 {
-	cancel_work_sync(&txwork);
-	skb_queue_purge(&txq);
+	cancel_work_sync(&tn->txwork);
+	skb_queue_purge(&tn->txq);
 }

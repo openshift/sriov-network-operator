@@ -26,7 +26,7 @@ source "$here/run-e2e-conformance-common"
 SOFTWARE_SRIOV_DIR="$here/sriov-e1000"
 SOFTWARE_SRIOV_WORKDIR=$(mktemp -d /tmp/software-sriov-ocp.XXXXXX)
 export CLUSTER_HAS_SOFTWARE_SRIOV=true
-export SRIOV_NODE_AND_DEVICE_NAME_FILTER="^.*:sriov0$"
+export SRIOV_NODE_AND_DEVICE_NAME_FILTER="^.*:sriov[02]$"
 
 check_requirements() {
   for cmd in kcli virsh podman make go jq base64 tar oc kubectl python3 timeout git; do
@@ -79,6 +79,8 @@ EOF
 # The module supplies all test PFs/VFs; virtio carries management and wire traffic.
 for ((num=0; num<NUM_OF_WORKERS; num++)); do
   printf -v uplink_mac '52:54:00:fb:%02x:02' "$num"
+  printf -v switchdev_mac '52:54:00:fb:%02x:03' "$num"
+  printf -v extra_mac '52:54:00:fb:%02x:04' "$num"
   cat <<EOF >> ./${cluster_name}-plan.yaml
   - $cluster_name-worker-$num$:
       nets:
@@ -88,6 +90,16 @@ for ((num=0; num<NUM_OF_WORKERS; num++)); do
         - name: $cluster_name
           type: virtio
           mac: $uplink_mac
+          noconf: true
+          numa: 0
+        - name: $cluster_name
+          type: virtio
+          mac: $switchdev_mac
+          noconf: true
+          numa: 1
+        - name: $cluster_name
+          type: virtio
+          mac: $extra_mac
           noconf: true
           numa: 1
       numcpus: 6

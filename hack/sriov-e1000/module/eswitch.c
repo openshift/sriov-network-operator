@@ -6,13 +6,6 @@
 #include <net/pkt_cls.h>
 #include "testnic.h"
 
-struct devlink *tn_devlink;
-struct net_device *tn_reps[TN_MAX_VFS];
-bool tn_switchdev;
-static LIST_HEAD(blocks);
-static LIST_HEAD(flows);
-static unsigned int flow_count;
-
 struct tn_keys {
 	struct flow_dissector_key_control control;
 	struct flow_dissector_key_basic basic;
@@ -38,7 +31,6 @@ static const unsigned int keysizes[] = {
 	sizeof_field(struct tn_keys, icmp), sizeof_field(struct tn_keys, vlan),
 	sizeof_field(struct tn_keys, tcp), sizeof_field(struct tn_keys, ip),
 };
-static struct flow_dissector dissector;
 struct tn_flow {
 	struct list_head list;
 	unsigned long cookie;
@@ -49,19 +41,19 @@ struct tn_flow {
 	u64 packets, bytes, lastused;
 };
 
-void tn_flows_flush(void)
+void tn_flows_flush(struct tn_device *tn)
 {
 	struct tn_flow *flow, *next;
 
 	lockdep_assert_held(&tn_lock);
-	list_for_each_entry_safe(flow, next, &flows, list) {
+	list_for_each_entry_safe(flow, next, &tn->flows, list) {
 		list_del(&flow->list);
 		kfree(flow);
 	}
-	flow_count = 0;
+	tn->flow_count = 0;
 }
 
-bool tn_offload(struct sk_buff *skb, int source)
+bool tn_offload(struct tn_device *tn, struct sk_buff *skb, int source)
 {
 	struct tn_keys packet = {};
 	struct tn_flow *flow;
@@ -69,15 +61,15 @@ bool tn_offload(struct sk_buff *skb, int source)
 	u8 *p = (u8 *)&packet;
 
 	lockdep_assert_held(&tn_lock);
-	if (list_empty(&flows))
+	if (list_empty(&tn->flows))
 		return false;
 	skb_reset_mac_header(skb);
 	skb->protocol = eth_hdr(skb)->h_proto;
 	skb_pull(skb, ETH_HLEN);
 	skb_reset_network_header(skb);
-	skb_flow_dissect(skb, &dissector, &packet, 0);
+	skb_flow_dissect(skb, &tn->dissector, &packet, 0);
 	skb_push(skb, ETH_HLEN);
-	list_for_each_entry(flow, &flows, list) {
+	list_for_each_entry(flow, &tn->flows, list) {
 		u8 *key = (u8 *)&flow->key, *mask = (u8 *)&flow->mask;
 
 		if (flow->source != source)
@@ -93,19 +85,19 @@ bool tn_offload(struct sk_buff *skb, int source)
 		if (flow->drop)
 			kfree_skb(skb);
 		else if (flow->dest >= 0)
-			tn_deliver(skb, flow->dest);
+			tn_deliver(tn, skb, flow->dest);
 		else
-			tn_inject(tn_wire, skb);
+			tn_inject(tn->wire, skb);
 		return true;
 	}
 	return false;
 }
 
-static struct tn_flow *find_flow(unsigned long cookie, int source)
+static struct tn_flow *find_flow(struct tn_device *tn, unsigned long cookie, int source)
 {
 	struct tn_flow *flow;
 
-	list_for_each_entry(flow, &flows, list)
+	list_for_each_entry(flow, &tn->flows, list)
 		if (flow->cookie == cookie && flow->source == source)
 			return flow;
 	return NULL;
@@ -114,6 +106,7 @@ static struct tn_flow *find_flow(unsigned long cookie, int source)
 static int flower(enum tc_setup_type type, void *type_data, void *cb_priv)
 {
 	struct net_device *dev = cb_priv;
+	struct tn_device *tn = tn_from_netdev(dev);
 	struct tn_netdev *priv = netdev_priv(dev);
 	struct flow_cls_offload *cls = type_data;
 	struct flow_action_entry *action;
@@ -127,13 +120,13 @@ static int flower(enum tc_setup_type type, void *type_data, void *cb_priv)
 	if (type != TC_SETUP_CLSFLOWER || cls->common.chain_index)
 		return -EOPNOTSUPP;
 	mutex_lock(&tn_lock);
-	old = find_flow(cls->cookie, priv->port);
+	old = find_flow(tn, cls->cookie, priv->port);
 	switch (cls->command) {
 	case FLOW_CLS_DESTROY:
 		if (old) {
 			list_del(&old->list);
 			kfree(old);
-			flow_count--;
+			tn->flow_count--;
 		}
 		goto out;
 	case FLOW_CLS_STATS:
@@ -149,7 +142,7 @@ static int flower(enum tc_setup_type type, void *type_data, void *cb_priv)
 		err = -EOPNOTSUPP;
 		goto out;
 	}
-	if (!tn_switchdev || (!old && flow_count >= 1024)) {
+	if (!tn->switchdev || (!old && tn->flow_count >= 1024)) {
 		err = -ENOSPC;
 		goto out;
 	}
@@ -165,11 +158,11 @@ static int flower(enum tc_setup_type type, void *type_data, void *cb_priv)
 	if (action->id == FLOW_ACTION_DROP) {
 		drop = true;
 	} else if (action->id == FLOW_ACTION_REDIRECT) {
-		if (action->dev == tn_pf) {
+		if (action->dev == tn->pf) {
 			found = true;
 		} else {
 			for (i = 0; i < tn_num_vfs; i++)
-				if (action->dev == tn_reps[i]) {
+				if (action->dev == tn->reps[i]) {
 					dest = i;
 					found = true;
 					break;
@@ -208,17 +201,17 @@ static int flower(enum tc_setup_type type, void *type_data, void *cb_priv)
 	if (old) {
 		list_del(&old->list);
 		kfree(old);
-		flow_count--;
+		tn->flow_count--;
 	}
 	/* Lower classifier priorities must win regardless of installation order. */
-	list_for_each_entry(cursor, &flows, list)
+	list_for_each_entry(cursor, &tn->flows, list)
 		if (flow->priority < cursor->priority) {
 			list_add_tail(&flow->list, &cursor->list);
 			goto added;
 		}
-	list_add_tail(&flow->list, &flows);
+	list_add_tail(&flow->list, &tn->flows);
  added:
-	flow_count++;
+	tn->flow_count++;
  out:
 	mutex_unlock(&tn_lock);
 	return err;
@@ -226,9 +219,10 @@ static int flower(enum tc_setup_type type, void *type_data, void *cb_priv)
 
 int tn_setup_tc(struct net_device *dev, enum tc_setup_type type, void *data)
 {
+	struct tn_device *tn = tn_from_netdev(dev);
 	if (type != TC_SETUP_BLOCK)
 		return -EOPNOTSUPP;
-	return flow_block_cb_setup_simple(data, &blocks, flower, dev, dev, true);
+	return flow_block_cb_setup_simple(data, &tn->blocks, flower, dev, dev, true);
 }
 
 static int rep_open(struct net_device *dev)
@@ -258,20 +252,20 @@ static void port_eth_set(struct devlink_port *port, struct net_device *dev)
 }
 
 /* Caller holds devlink instance lock, never tn_lock across netdev operations. */
-static int resize_reps(unsigned int count)
+static int resize_reps(struct tn_device *tn, unsigned int count)
 {
 	unsigned int i;
 	int err = 0;
 
 	for (i = 0; i < TN_MAX_VFS; i++) {
-		struct net_device *dev = tn_reps[i];
+		struct net_device *dev = tn->reps[i];
 		struct tn_netdev *priv;
 
 		if (dev && i >= count) {
 			priv = netdev_priv(dev);
 			mutex_lock(&tn_lock);
-			tn_flows_flush();
-			tn_reps[i] = NULL;
+			tn_flows_flush(tn);
+			tn->reps[i] = NULL;
 			mutex_unlock(&tn_lock);
 			unregister_netdev(dev);
 			devlink_port_type_clear(&priv->dlport);
@@ -285,8 +279,12 @@ static int resize_reps(unsigned int count)
 				break;
 			}
 			priv = netdev_priv(dev);
+			priv->tn = tn;
 			priv->port = i;
-			snprintf(dev->name, IFNAMSIZ, "sriovrep%u", i);
+			if (tn->index)
+				snprintf(dev->name, IFNAMSIZ, "sriov%crep%u", '0' + tn->index, i);
+			else
+				snprintf(dev->name, IFNAMSIZ, "sriovrep%u", i);
 			dev->netdev_ops = &rep_ops;
 			dev->min_mtu = ETH_MIN_MTU;
 			dev->max_mtu = 9000;
@@ -294,10 +292,10 @@ static int resize_reps(unsigned int count)
 			dev->features |= NETIF_F_HW_TC;
 			dev->hw_features |= NETIF_F_HW_TC;
 			eth_hw_addr_random(dev);
-			SET_NETDEV_DEV(dev, tn_pf->dev.parent);
-			devlink_port_init(tn_devlink, &priv->dlport);
+			SET_NETDEV_DEV(dev, tn->pf->dev.parent);
+			devlink_port_init(tn->devlink, &priv->dlport);
 			devlink_port_attrs_pci_vf_set(&priv->dlport, 0, 0, i, false);
-			err = devl_port_register(tn_devlink, &priv->dlport, i + 1);
+			err = devl_port_register(tn->devlink, &priv->dlport, i + 1);
 			if (err) {
 				devlink_port_fini(&priv->dlport);
 				free_netdev(dev);
@@ -313,47 +311,50 @@ static int resize_reps(unsigned int count)
 			}
 			port_eth_set(&priv->dlport, dev);
 			mutex_lock(&tn_lock);
-			tn_reps[i] = dev;
+			tn->reps[i] = dev;
 			mutex_unlock(&tn_lock);
 		}
 	}
 	return err;
 }
 
-int tn_eswitch_resize(unsigned int count)
+int tn_eswitch_resize(struct tn_device *tn, unsigned int count)
 {
 	int err;
 
-	devl_lock(tn_devlink);
-	err = resize_reps(tn_switchdev ? count : 0);
+	devl_lock(tn->devlink);
+	err = resize_reps(tn, tn->switchdev ? count : 0);
 	if (err)
-		resize_reps(0);
-	devl_unlock(tn_devlink);
+		resize_reps(tn, 0);
+	devl_unlock(tn->devlink);
 	return err;
 }
 
 static int mode_get(struct devlink *devlink, u16 *mode)
 {
-	*mode = READ_ONCE(tn_switchdev) ? DEVLINK_ESWITCH_MODE_SWITCHDEV : DEVLINK_ESWITCH_MODE_LEGACY;
+	struct tn_device *tn = *(struct tn_device **)devlink_priv(devlink);
+
+	*mode = READ_ONCE(tn->switchdev) ? DEVLINK_ESWITCH_MODE_SWITCHDEV : DEVLINK_ESWITCH_MODE_LEGACY;
 	return 0;
 }
 static int mode_set(struct devlink *devlink, u16 mode, struct netlink_ext_ack *extack)
 {
+	struct tn_device *tn = *(struct tn_device **)devlink_priv(devlink);
 	bool enable = mode == DEVLINK_ESWITCH_MODE_SWITCHDEV;
 	int err;
 
 	if (!enable && mode != DEVLINK_ESWITCH_MODE_LEGACY)
 		return -EOPNOTSUPP;
-	if (enable == tn_switchdev)
+	if (enable == tn->switchdev)
 		return 0;
-	err = resize_reps(enable ? pci_num_vf(to_pci_dev(tn_pf->dev.parent)) : 0);
+	err = resize_reps(tn, enable ? pci_num_vf(to_pci_dev(tn->pf->dev.parent)) : 0);
 	if (err) {
-		resize_reps(0);
+		resize_reps(tn, 0);
 		return err;
 	}
 	mutex_lock(&tn_lock);
-	tn_flows_flush();
-	tn_switchdev = enable;
+	tn_flows_flush(tn);
+	tn->switchdev = enable;
 	mutex_unlock(&tn_lock);
 	return 0;
 }
@@ -361,46 +362,50 @@ static const struct devlink_ops dl_ops = {
 	.eswitch_mode_get = mode_get, .eswitch_mode_set = mode_set,
 };
 
-int tn_eswitch_attach(struct pci_dev *pdev)
+int tn_eswitch_attach(struct tn_device *tn, struct pci_dev *pdev)
 {
-	struct tn_netdev *priv = netdev_priv(tn_pf);
+	struct tn_netdev *priv = netdev_priv(tn->pf);
 	struct devlink_port_attrs attrs = { .flavour = DEVLINK_PORT_FLAVOUR_PHYSICAL };
 	int err;
 
-	skb_flow_dissector_init(&dissector, keymap, ARRAY_SIZE(keymap));
-	tn_devlink = devlink_alloc(&dl_ops, 0, &pdev->dev);
-	if (!tn_devlink)
+	skb_flow_dissector_init(&tn->dissector, keymap, ARRAY_SIZE(keymap));
+	tn->devlink = devlink_alloc(&dl_ops, sizeof(struct tn_device *), &pdev->dev);
+	if (!tn->devlink)
 		return -ENOMEM;
-	devlink_register(tn_devlink);
-	devl_lock(tn_devlink);
-	devlink_port_init(tn_devlink, &priv->dlport);
+	*(struct tn_device **)devlink_priv(tn->devlink) = tn;
+	INIT_LIST_HEAD(&tn->blocks);
+	INIT_LIST_HEAD(&tn->flows);
+	devlink_register(tn->devlink);
+	devl_lock(tn->devlink);
+	devlink_port_init(tn->devlink, &priv->dlport);
 	attrs.switch_id.id_len = 4;
 	memcpy(attrs.switch_id.id, "snic", 4);
+	attrs.switch_id.id[3] += tn->index;
 	devlink_port_attrs_set(&priv->dlport, &attrs);
-	err = devl_port_register(tn_devlink, &priv->dlport, 0);
-	devl_unlock(tn_devlink);
+	err = devl_port_register(tn->devlink, &priv->dlport, 0);
+	devl_unlock(tn->devlink);
 	if (err) {
 		devlink_port_fini(&priv->dlport);
-		devlink_unregister(tn_devlink);
-		devlink_free(tn_devlink);
-		tn_devlink = NULL;
+		devlink_unregister(tn->devlink);
+		devlink_free(tn->devlink);
+		tn->devlink = NULL;
 		return err;
 	}
-	SET_NETDEV_DEVLINK_PORT(tn_pf, &priv->dlport);
+	SET_NETDEV_DEVLINK_PORT(tn->pf, &priv->dlport);
 	return 0;
 }
 
-void tn_eswitch_detach(void)
+void tn_eswitch_detach(struct tn_device *tn)
 {
-	struct tn_netdev *priv = netdev_priv(tn_pf);
+	struct tn_netdev *priv = netdev_priv(tn->pf);
 
-	devl_lock(tn_devlink);
-	resize_reps(0);
+	devl_lock(tn->devlink);
+	resize_reps(tn, 0);
 	devlink_port_type_clear(&priv->dlport);
 	devl_port_unregister(&priv->dlport);
 	devlink_port_fini(&priv->dlport);
-	devl_unlock(tn_devlink);
-	devlink_unregister(tn_devlink);
-	devlink_free(tn_devlink);
-	tn_devlink = NULL;
+	devl_unlock(tn->devlink);
+	devlink_unregister(tn->devlink);
+	devlink_free(tn->devlink);
+	tn->devlink = NULL;
 }

@@ -3,8 +3,10 @@
 Imported from kubevirtci commit `68a05a071c241c53909469487feb2fe480201214`.
 Driver changes after the import are maintained in this repository.
 
-The Kubernetes and OpenShift virtual runners use `sriov0` for netdevice,
-VFIO and switchdev tests. QEMU supplies only virtio management and test-wire
+The Kubernetes virtual runner uses `sriov0` for netdevice, VFIO and switchdev
+tests. OpenShift retains three independent software PFs: `sriov0` on NUMA 0
+and `sriov1`/`sriov2` on NUMA 1. Regular conformance selects `sriov0` and
+`sriov2`; switchdev discovery can use the independent PFs. QEMU supplies only virtio management and test-wire
 NICs. The module's `sriovwire0` port connects to the shared test network through
 a dedicated Linux bridge; management traffic stays on its own NIC. Both guest
 NUMA nodes and the NIC pins are retained.
@@ -41,10 +43,11 @@ a fresh node. This is a software test backend, not hardware acceleration.
 OpenShift uses `install-ocp.sh` to build the same sources with the release's
 Driver Toolkit and verify the module matches the workers' exact kernel. A
 worker MachineConfig starts the cached loader image before OVS, kubelet and
-SR-IOV configuration. It puts the synthetic PF/VFs on NUMA node 1 and leaves
+SR-IOV configuration. It loads `pf_nodes=0,1,1` to preserve the previous PF placement and leaves
 VF creation and binding to the operator's policies. The loader locates the
 virtio wire by its attested MAC, refuses management or other owned links,
-and only attaches the dedicated wire bridge. Host OVS/OVN bridges stay intact.
+and attaches one dedicated wire bridge per PF. Three virtio test wires retain
+the old NIC NUMA pins (0, 1, 1). Host OVS/OVN bridges stay intact.
 
 The loader image is pulled onto every worker before rollout and is started
 with `--pull=never`, retaining the existing registry credential/cache flow.
@@ -61,6 +64,13 @@ available outside these dedicated software-device topologies.
 
 `tests/smoke-ocp-loader.sh` exercises the OpenShift image entrypoint in a
 disposable two-NUMA-node VM, with the module at `/opt/software-sriov` and an
-unconfigured virtio wire. It checks NUMA-1 placement, rejects configured or
+three unconfigured virtio wires (MAC suffixes 02, 03, 04). It checks each PF
+and VF NUMA placement, rejects configured or
 foreign-owned wires, and verifies repeated loads preserve VF counts, binding
 and VLAN policy. It can run before `tests/smoke.sh`; no OCP cluster is needed.
+
+`pf_nodes` is optional; omitting it retains one PF and the existing `numa_node`
+parameter. Each listed node creates a PCI PF at `facb:00:0N.0`, named `sriovN`,
+with independent policies, native/VFIO VFs, devlink ports, TC flows and a
+`sriovwireN` transport. `tests/smoke-multi-pf.sh` checks independent concurrent
+PF traffic, VLANs, switchdev/TC and VFIO binding in a disposable VM.
