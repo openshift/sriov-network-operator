@@ -1,0 +1,13 @@
+ARG DTK
+FROM ${DTK} AS build
+ARG KERNEL
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+COPY module /build/module
+RUN test -d /usr/src/kernels/${KERNEL} && make -C /build/module KDIR=/usr/src/kernels/${KERNEL} -j2 && test "$(modinfo -F vermagic /build/module/kubevirtci_e1000.ko | cut -d' ' -f1)" = "${KERNEL}"
+FROM registry.access.redhat.com/ubi9/ubi:9.6
+# Track the supported distribution's kmod/iproute updates.
+# hadolint ignore=DL3041
+RUN dnf install -y kmod iproute && dnf clean all
+COPY --from=build /build/module/kubevirtci_e1000.ko /opt/software-sriov/kubevirtci_e1000.ko
+COPY load-driver.sh /opt/software-sriov/load-driver.sh
+ENTRYPOINT ["bash", "/opt/software-sriov/load-driver.sh"]
