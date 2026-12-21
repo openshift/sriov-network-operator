@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -119,10 +120,18 @@ var _ = Describe("OVSNetwork Controller", Ordered, func() {
 			}, util.APITimeout, util.RetryInterval).Should(Succeed())
 
 			By("Update OVSNetwork CR")
-			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: netCR.Name,
-				Namespace: netCR.Namespace}, netCR)).NotTo(HaveOccurred())
-			netCR.Spec.Vlan = 200
-			Expect(k8sClient.Update(ctx, netCR)).NotTo(HaveOccurred())
+			retryErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				// Retrieve the latest version of OVSNetwork before attempting update
+				// RetryOnConflict uses exponential backoff to avoid exhausting the apiserver
+				getErr := k8sClient.Get(ctx, types.NamespacedName{Name: netCR.Name,
+					Namespace: netCR.Namespace}, netCR)
+				if getErr != nil {
+					return getErr
+				}
+				netCR.Spec.Vlan = 200
+				return k8sClient.Update(ctx, netCR)
+			})
+			Expect(retryErr).NotTo(HaveOccurred())
 
 			By("Check NetworkAttachmentDefinition is updated")
 			Eventually(func(g Gomega) {
