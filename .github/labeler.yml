@@ -1,16 +1,29 @@
-# Label PRs that touch Go test files
+# PR triage labels; applied by .github/workflows/pr-labeler.yml
 tests:
   - changed-files:
       - any-glob-to-any-file: "**/*_test.go"
       - any-glob-to-any-file: "test/**"
-
-# Label PRs that touch documentation
 docs:
   - changed-files:
       - any-glob-to-any-file: "**/*.md"
       - any-glob-to-any-file: "doc/**"
-
-# Label PRs that touch GitHub workflows
 ci:
   - changed-files:
-      - any-glob-to-any-file: ".github/workflows/**"
+      - any-glob-to-any-file: ".github/**"
+      - any-glob-to-any-file: "hack/**"
+deps:
+  - changed-files:
+      - any-glob-to-any-file: "go.mod"
+      - any-glob-to-any-file: "go.sum"
+      - any-glob-to-any-file: "vendor/**"
+
+api:
+  - changed-files:
+      - any-glob-to-any-file: "api/**"
+      - any-glob-to-any-file: "config/**"
+helm:
+  - changed-files:
+      - any-glob-to-any-file: "deployment/sriov-network-operator-chart/**"
+daemon:
+  - changed-files:
+      - any-glob-to-any-file: "Dockerfile.sriov-network-config-daemon"
