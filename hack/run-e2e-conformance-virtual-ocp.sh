@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -xeo pipefail
 
-OCP_VERSION=${OCP_VERSION:-4.22.3}
+OCP_VERSION=${OCP_VERSION:-5.0.4}
 OCP_RELEASE_TYPE=${OCP_RELEASE_TYPE:-stable}
 cluster_name=${CLUSTER_NAME:-ocp-virt}
 domain_name=lab
@@ -153,6 +153,34 @@ if ! $ready; then
     kubectl get nodes
     exit 1
 fi
+
+# TODO: Remove this workaround once the CI payload's CNO grants Multus DRA read access.
+# Bind a separate role to the subjects CNO uses for Multus in this cluster.
+multus_subjects=$(kubectl get clusterrolebinding multus-group multus-non-identity-enabled \
+  --ignore-not-found -o json | jq -ce '
+    [.items[] | select(.roleRef.kind == "ClusterRole" and .roleRef.name == "multus") | .subjects[]]
+    | unique | select(length > 0)')
+cat <<EOF | kubectl apply -f -
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sriov-conformance-multus-dra
+rules:
+# Match the Multus DRA permissions introduced in https://github.com/k8snetworkplumbingwg/multus-cni/pull/1492
+- apiGroups: ["resource.k8s.io"]
+  resources: ["resourceclaims", "resourceclaims/status", "resourceslices"]
+  verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: sriov-conformance-multus-dra
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: sriov-conformance-multus-dra
+subjects: ${multus_subjects}
+EOF
 
 echo "## label cluster workers as sriov capable"
 for ((num=0; num<NUM_OF_WORKERS; num++))
@@ -523,8 +551,14 @@ host() {
     -- chroot /host bash -ceu '"$@"; echo MOCK_SMARTNIC_HOST_OK' -- "$@" | tee "$log"
   [[ $(tail -n 1 "$log") == MOCK_SMARTNIC_HOST_OK ]] || fail "Node command failed on $node; see $log"
 }
-  toolkit=$(oc get is -n openshift driver-toolkit -o jsonpath='{.status.tags[?(@.tag=="latest")].items[0].dockerImageReference}')
-  [[ $toolkit == *@sha256:* ]] || fail 'Driver Toolkit digest is unavailable.'
+  toolkit_tag=latest
+  if [[ $kernel == *.el10[._]* ]]; then
+    toolkit_tag=latest-rhel-10
+  fi
+  toolkit=$(oc get is -n openshift driver-toolkit -o json | jq -r --arg tag "$toolkit_tag" '
+    .status.tags[] | select(.tag == $tag) | .items[0].dockerImageReference')
+  [[ $toolkit == *@sha256:* ]] || fail "Driver Toolkit digest is unavailable for tag $toolkit_tag (worker kernel $kernel)."
+  echo "Building mock driver for $kernel with driver-toolkit:$toolkit_tag ($toolkit)"
   registry=$(oc get route -n openshift-image-registry default-route -o jsonpath='{.spec.host}')
   [[ $registry =~ ^[a-zA-Z0-9.-]+$ ]] || fail 'Internal registry route is unavailable.'
   oc create namespace "$ns" --dry-run=client -o yaml | oc apply -f -

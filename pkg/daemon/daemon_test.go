@@ -325,8 +325,7 @@ var _ = Describe("Daemon Controller", Ordered, func() {
 			eventuallySyncStatusEqual(nodeState, constants.SyncStatusSucceeded)
 
 			By("add spec to node state")
-			err := k8sClient.Get(ctx, types.NamespacedName{Namespace: nodeState.Namespace, Name: nodeState.Name}, nodeState)
-			Expect(err).ToNot(HaveOccurred())
+			originalNodeState := nodeState.DeepCopy()
 
 			nodeState.Spec.Interfaces = []sriovnetworkv1.Interface{
 				{Name: "eno1",
@@ -341,8 +340,7 @@ var _ = Describe("Daemon Controller", Ordered, func() {
 					}},
 			}
 
-			err = k8sClient.Update(ctx, nodeState)
-			Expect(err).ToNot(HaveOccurred())
+			Expect(k8sClient.Patch(ctx, nodeState, client.MergeFrom(originalNodeState))).To(Succeed())
 
 			By("waiting to require drain")
 			EventuallyWithOffset(1, func(g Gomega) {
@@ -351,11 +349,9 @@ var _ = Describe("Daemon Controller", Ordered, func() {
 				g.Expect(daemonReconciler.GetLastAppliedGeneration()).To(Equal(int64(2)))
 			}, waitTime, retryTime).Should(Succeed())
 
-			err = k8sClient.Get(ctx, types.NamespacedName{Namespace: nodeState.Namespace, Name: nodeState.Name}, nodeState)
-			Expect(err).ToNot(HaveOccurred())
+			originalNodeState = nodeState.DeepCopy()
 			nodeState.Spec.Interfaces = []sriovnetworkv1.Interface{}
-			err = k8sClient.Update(ctx, nodeState)
-			Expect(err).ToNot(HaveOccurred())
+			Expect(k8sClient.Patch(ctx, nodeState, client.MergeFrom(originalNodeState))).To(Succeed())
 
 			EventuallyWithOffset(1, func(g Gomega) {
 				g.Expect(k8sClient.Get(context.Background(), types.NamespacedName{Namespace: nodeState.Namespace, Name: nodeState.Name}, nodeState)).
