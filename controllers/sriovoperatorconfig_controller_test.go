@@ -1024,7 +1024,7 @@ var _ = Describe("SriovOperatorConfig controller", Ordered, func() {
 		// (See https://book.kubebuilder.io/reference/envtest#testing-considerations). Since Service and DaemonSet are deleted when default/SriovOperatorConfig is no longer
 		// present, it's important that webhook configurations are deleted as well.
 		It("should delete the webhooks when SriovOperatorConfig/default is deleted", func() {
-			DeferCleanup(k8sClient.Create, context.Background(), makeDefaultSriovOpConfig())
+			DeferCleanup(recreateDefaultSriovOpConfig)
 
 			err := k8sClient.Delete(context.Background(), &sriovnetworkv1.SriovOperatorConfig{
 				ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "default"},
@@ -1044,7 +1044,7 @@ var _ = Describe("SriovOperatorConfig controller", Ordered, func() {
 		})
 
 		It("should add/delete finalizer 'operatorconfig' when SriovOperatorConfig/default is added/deleted", func() {
-			DeferCleanup(k8sClient.Create, context.Background(), makeDefaultSriovOpConfig())
+			DeferCleanup(recreateDefaultSriovOpConfig)
 
 			// verify that finalizer has been added upon object creation
 			config := &sriovnetworkv1.SriovOperatorConfig{}
@@ -1487,6 +1487,20 @@ func makeDefaultSriovOpConfig() *sriovnetworkv1.SriovOperatorConfig {
 		LogLevel:                 2,
 	}
 	return config
+}
+
+// recreateDefaultSriovOpConfig waits for the in-flight deletion of the default
+// SriovOperatorConfig to complete before creating a new instance for the next test.
+// The controller removes the finalizer only after the webhook and DRA objects are
+// deleted, so recreating the object right away would fail with
+// "object is being deleted: ... already exists".
+func recreateDefaultSriovOpConfig() {
+	err := util.WaitForNamespacedObjectDeleted(
+		&sriovnetworkv1.SriovOperatorConfig{}, k8sClient, testNamespace, consts.DefaultConfigName, util.RetryInterval, util.APITimeout)
+	Expect(err).NotTo(HaveOccurred())
+
+	err = k8sClient.Create(context.Background(), makeDefaultSriovOpConfig())
+	Expect(err).NotTo(HaveOccurred())
 }
 
 func assertResourceExists(gvk schema.GroupVersionKind, key client.ObjectKey) {

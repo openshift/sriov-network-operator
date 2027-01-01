@@ -235,6 +235,7 @@ spec:
 ### Operations
 - [Troubleshooting](doc/troubleshooting.md) - Common issues and solutions
 - [Monitoring](doc/monitoring.md) - Metrics and observability
+- [Runtime Dependencies](doc/runtime-dependencies.md) - External binaries the components need on the nodes at runtime
 
 ### Development
 - [Developer Guide](doc/hacking.md) - Building and development workflow
